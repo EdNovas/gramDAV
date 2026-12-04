@@ -169,45 +169,39 @@ type Retention struct {
 	Period Duration `toml:"period"`
 }
 
+// orDefault returns a Worker's own setting from [workers.NAME], own, if it
+// has one, else the [worker] setting, all.
+func orDefault[T ~int | ~int64](own, all T) T {
+	if own > 0 {
+		return own
+	}
+	return all
+}
+
 // SliceSize is the configured slice size of the named Worker.
 func (c Config) SliceSize(worker string) Size {
-	if o := c.Workers[worker].SliceSize; o > 0 {
-		return o
-	}
-	return c.Worker.SliceSize
+	return orDefault(c.Workers[worker].SliceSize, c.Worker.SliceSize)
 }
 
 // ConcurrentUploads is how many slices the named Worker uploads at once.
 func (c Config) ConcurrentUploads(worker string) int {
-	if o := c.Workers[worker].ConcurrentUploads; o > 0 {
-		return o
-	}
-	return c.Worker.ConcurrentUploads
+	return orDefault(c.Workers[worker].ConcurrentUploads, c.Worker.ConcurrentUploads)
 }
 
 // DailyCap is the named Worker's daily cap.
 func (c Config) DailyCap(worker string) Size {
-	if o := c.Workers[worker].DailyCap; o > 0 {
-		return o
-	}
-	return c.Worker.DailyCap
+	return orDefault(c.Workers[worker].DailyCap, c.Worker.DailyCap)
 }
 
 // DownloadConnections is how many connections the named Worker downloads
 // blocks over.
 func (c Config) DownloadConnections(worker string) int {
-	if o := c.Workers[worker].DownloadConnections; o > 0 {
-		return o
-	}
-	return c.Worker.DownloadConnections
+	return orDefault(c.Workers[worker].DownloadConnections, c.Worker.DownloadConnections)
 }
 
 // ReadStreams is how many read streams the named Worker serves at once.
 func (c Config) ReadStreams(worker string) int {
-	if o := c.Workers[worker].ReadStreams; o > 0 {
-		return o
-	}
-	return c.Worker.ReadStreams
+	return orDefault(c.Workers[worker].ReadStreams, c.Worker.ReadStreams)
 }
 
 // DailyCapLocation is the time zone whose midnight starts a new day for
@@ -379,20 +373,19 @@ func (c Config) validate() error {
 		errs = append(errs, errors.New("read.resend_after must be positive"))
 	}
 	for name, o := range c.Workers {
-		if o.ReadStreams < 0 {
-			errs = append(errs, fmt.Errorf("workers.%s.read_streams must not be negative", name))
-		}
-		if o.DownloadConnections < 0 {
-			errs = append(errs, fmt.Errorf("workers.%s.download_connections must not be negative", name))
-		}
-		if o.SliceSize < 0 {
-			errs = append(errs, fmt.Errorf("workers.%s.slice_size must not be negative", name))
-		}
-		if o.ConcurrentUploads < 0 {
-			errs = append(errs, fmt.Errorf("workers.%s.concurrent_uploads must not be negative", name))
-		}
-		if o.DailyCap < 0 {
-			errs = append(errs, fmt.Errorf("workers.%s.daily_cap must not be negative", name))
+		for _, s := range []struct {
+			key   string
+			value int64
+		}{
+			{"read_streams", int64(o.ReadStreams)},
+			{"download_connections", int64(o.DownloadConnections)},
+			{"slice_size", int64(o.SliceSize)},
+			{"concurrent_uploads", int64(o.ConcurrentUploads)},
+			{"daily_cap", int64(o.DailyCap)},
+		} {
+			if s.value < 0 {
+				errs = append(errs, fmt.Errorf("workers.%s.%s must not be negative", name, s.key))
+			}
 		}
 	}
 	if c.Upload.SpoolDir == "" {
