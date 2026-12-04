@@ -12,9 +12,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -32,10 +34,59 @@ type Result struct {
 	Size int64
 	// Started is when pg_dump started, the time in the file name.
 	Started time.Time
+	// Deleted lists the paths of old backups deleted afterwards.
+	Deleted []string
 }
 
-// Run makes one backup of the database at databaseURL into cfg.Dir.
+// Run makes one backup of the database at databaseURL into cfg.Dir and then
+// deletes the backups older than cfg.Retention, and what interrupted backups
+// that old left behind. A failed backup deletes nothing. When deleting fails,
+// Run returns the backup it made together with the error.
 func Run(ctx context.Context, databaseURL string, cfg config.Backup) (Result, error) {
+	res, err := dump(ctx, databaseURL, cfg)
+	if err != nil {
+		return res, err
+	}
+	res.Deleted, err = prune(cfg.Dir, res.Started.Add(-time.Duration(cfg.Retention)))
+	return res, err
+}
+
+// fileName matches the files backups leave in the backup directory: complete
+// backups and the partial files of running or interrupted ones.
+var fileName = regexp.MustCompile(`^gramdav-(\d{8}T\d{6}Z)\.dump(\.partial-[0-9]+)?$`)
+
+// prune deletes the backups in dir that started before cutoff.
+func prune(dir string, cutoff time.Time) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("delete old backups: %w", err)
+	}
+	var deleted []string
+	var errs []error
+	for _, e := range entries {
+		m := fileName.FindStringSubmatch(e.Name())
+		if m == nil || !e.Type().IsRegular() {
+			continue
+		}
+		at, err := time.Parse(timeFormat, m[1])
+		if err != nil || !at.Before(cutoff) {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, err)
+			continue
+		}
+		deleted = append(deleted, p)
+	}
+	if err := errors.Join(errs...); err != nil {
+		return deleted, fmt.Errorf("delete old backups: %w", err)
+	}
+	return deleted, nil
+}
+
+// dump runs pg_dump into a new backup file.
+func dump(ctx context.Context, databaseURL string, cfg config.Backup) (Result, error) {
 	started := time.Now().UTC().Truncate(time.Second)
 	name := "gramdav-" + started.Format(timeFormat) + ".dump"
 	if err := checkDir(cfg.Dir); err != nil {

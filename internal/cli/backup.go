@@ -18,5 +18,8 @@ func (c command) backup(ctx context.Context, args []string) error {
 	if res.File != "" {
 		fmt.Fprintf(c.stdout, "wrote backup %s (%s)\n", res.File, config.Size(res.Size))
 	}
+	for _, p := range res.Deleted {
+		fmt.Fprintf(c.stdout, "deleted backup %s, older than %s\n", p, cfg.Backup.Retention)
+	}
 	return err
 }
