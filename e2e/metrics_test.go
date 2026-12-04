@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -460,4 +461,46 @@ func TestMetricsReportDamagedFilesAndTheLastIntegrityCheck(t *testing.T) {
 	expectMetric(t, m, 1, "gramdav_damaged_files")
 	expectTimestamp(t, m, before, time.Now(), "gramdav_integrity_last_check_timestamp_seconds")
 	expectMetric(t, m, 0, "gramdav_integrity_last_check_unchecked_messages")
+}
+
+func TestMetricsReportTheLastBackupAndWhetherBackupsFail(t *testing.T) {
+	t.Run("backups succeed", func(t *testing.T) {
+		backups := t.TempDir()
+		before := time.Now()
+		s := gramdavtest.Start(t, withBackups(t, backups), withBackupInterval(time.Hour))
+		eventually(t, "/metrics reports a backup", func() bool {
+			v, _ := scrape(t, s).value("gramdav_backup_last_success_timestamp_seconds")
+			return v > 0
+		})
+		m := scrape(t, s)
+		if files := backupFiles(t, backups); len(files) != 1 {
+			t.Fatalf("backups %v, want one", files)
+		}
+		expectMetric(t, m, 1, "gramdav_backup_enabled")
+		expectMetric(t, m, 0, "gramdav_backup_failing")
+		expectTimestamp(t, m, before, time.Now(), "gramdav_backup_last_success_timestamp_seconds")
+		expectMetric(t, m, 0, "gramdav_backup_last_failure_timestamp_seconds")
+		expectTimestamp(t, m, before.Add(time.Hour), time.Now().Add(time.Hour), "gramdav_backup_next_timestamp_seconds")
+	})
+	t.Run("backups fail", func(t *testing.T) {
+		before := time.Now()
+		s := gramdavtest.Start(t, gramdavtest.WithConfig(func(c *config.Config) {
+			c.Backup.Dir = t.TempDir()
+			c.Backup.PgDump = filepath.Join(t.TempDir(), "no-pg_dump")
+		}))
+		eventually(t, "/metrics reports the backup failing", func() bool {
+			v, _ := scrape(t, s).value("gramdav_backup_failing")
+			return v == 1
+		})
+		m := scrape(t, s)
+		expectMetric(t, m, 1, "gramdav_backup_enabled")
+		expectMetric(t, m, 0, "gramdav_backup_last_success_timestamp_seconds")
+		expectTimestamp(t, m, before, time.Now(), "gramdav_backup_last_failure_timestamp_seconds")
+	})
+	t.Run("backups off", func(t *testing.T) {
+		m := scrape(t, gramdavtest.Start(t))
+		expectMetric(t, m, 0, "gramdav_backup_enabled")
+		expectMetric(t, m, 0, "gramdav_backup_failing")
+		expectMetric(t, m, 0, "gramdav_backup_last_success_timestamp_seconds")
+	})
 }

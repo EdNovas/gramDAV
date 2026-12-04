@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"gramdav/internal/backup"
 	"gramdav/internal/config"
 	"gramdav/internal/content"
 	"gramdav/internal/integrity"
@@ -27,8 +28,9 @@ type Sources struct {
 	Schedule *schedule.Scheduler
 	Content  *content.Store
 	// Reads is fed by content.Options.OnBlockRead.
-	Reads *Reads
-	Log   *slog.Logger
+	Reads   *Reads
+	Backups *backup.Scheduler
+	Log     *slog.Logger
 }
 
 // Handler serves the metrics.
@@ -50,7 +52,7 @@ func Handler(src Sources) http.Handler {
 // collect computes every metric.
 func (src Sources) collect(ctx context.Context) ([]*family, error) {
 	var all []*family
-	for _, group := range []func(context.Context) ([]*family, error){src.workers, src.uploads, src.integrity} {
+	for _, group := range []func(context.Context) ([]*family, error){src.workers, src.uploads, src.integrity, src.backups} {
 		fs, err := group(ctx)
 		if err != nil {
 			return nil, err
@@ -142,6 +144,25 @@ func (src Sources) integrity(ctx context.Context) ([]*family, error) {
 		gauge("gramdav_integrity_last_check_unchecked_messages",
 			"Slice messages the last integrity check could not check because no Worker could read their storage channel.").
 			add(float64(unchecked)),
+	}, nil
+}
+
+// backups are the metrics of metadata backups.
+func (src Sources) backups(context.Context) ([]*family, error) {
+	st := src.Backups.Status()
+	return []*family{
+		gauge("gramdav_backup_enabled", "Whether serve backs the database up (1: backup.dir is set) or not (0).").
+			add(boolValue(!st.Off)),
+		gauge("gramdav_backup_failing", "Whether the last backup attempt failed (1) or not (0); serve tries again one backup.interval later.").
+			add(boolValue(st.Failing())),
+		gauge("gramdav_backup_last_success_timestamp_seconds",
+			"When the newest backup in backup.dir was started, as a Unix time; 0 if there is none.").
+			add(unixTime(st.LastSuccess)),
+		gauge("gramdav_backup_last_failure_timestamp_seconds",
+			"When the last failed backup attempt failed, as a Unix time; 0 if none failed since serve started.").
+			add(unixTime(st.LastFailure)),
+		gauge("gramdav_backup_next_timestamp_seconds", "When the next backup is due, as a Unix time; 0 when backups are off.").
+			add(unixTime(st.Next)),
 	}, nil
 }
 

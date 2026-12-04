@@ -218,7 +218,7 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 	mux := http.NewServeMux()
 	mux.Handle("/dav/", dav)
 	mux.Handle("/metrics", metrics.Handler(metrics.Sources{
-		Pool: pool, Config: cfg, Workers: workers, Schedule: sched, Content: contents, Reads: reads, Log: log,
+		Pool: pool, Config: cfg, Workers: workers, Schedule: sched, Content: contents, Reads: reads, Backups: backups, Log: log,
 	}))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
