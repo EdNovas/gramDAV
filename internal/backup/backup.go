@@ -104,7 +104,11 @@ func dump(ctx context.Context, databaseURL string, cfg config.Backup) (Result, e
 		}
 	}()
 
-	cmd := exec.CommandContext(ctx, cfg.PgDump, "--format=custom", "--no-password", "--dbname="+databaseURL)
+	conn, password := splitPassword(databaseURL)
+	cmd := exec.CommandContext(ctx, cfg.PgDump, "--format=custom", "--no-password", "--dbname="+conn)
+	if password != "" {
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+password)
+	}
 	cmd.Stdout = f
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
