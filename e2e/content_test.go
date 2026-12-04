@@ -2,16 +2,19 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"fmt"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"gramdav/internal/config"
 	"gramdav/internal/gramdavtest"
+	"gramdav/internal/telegram/fake"
 	"gramdav/internal/testenv"
 )
 
@@ -137,6 +140,28 @@ func TestOverwrittenAndDeletedContentKeepsItsSlicesInTheChannel(t *testing.T) {
 	assertPaths(t, lsjson(t, rc, "alice:dir"))
 	if n := messageCount(s); n != 2 {
 		t.Errorf("after a delete the channels hold %d messages, want both still", n)
+	}
+}
+
+func TestReadSurvivesFileReferencesExpiringMidway(t *testing.T) {
+	s, _, rc := startWithStorage(t, withSliceSize(testSliceSize))
+	data := randomBytes(3, 3*testSliceSize)
+	local := writeLocal(t, map[string][]byte{"film.mkv": data})
+	rc.MustRun(t, "copy", local, "alice:media")
+	// From now on, every third block request finds every file reference
+	// handed out so far expired, as Telegram's do after some hours.
+	var getFiles atomic.Int64
+	s.Telegram.Intercept(func(_ context.Context, c fake.Call) error {
+		if c.Method == fake.MethodGetFile && getFiles.Add(1)%3 == 0 {
+			s.Telegram.ExpireFileReferences()
+		}
+		return nil
+	})
+
+	rc.MustRun(t, "check", "--download", local, "alice:media")
+
+	if getFiles.Load() < 3 {
+		t.Fatalf("only %d block requests; no reference expired during the read", getFiles.Load())
 	}
 }
 
