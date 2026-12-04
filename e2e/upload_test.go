@@ -303,6 +303,47 @@ func TestDeletingAnUploadInProgressLeavesNoSpoolAndNoMessages(t *testing.T) {
 	}
 }
 
+func TestARestartDuringAnOverwriteKeepsTheOldFileCleansUpAndRcloneUploadsItAgain(t *testing.T) {
+	s, alice, rc := startWithStorage(t, withSliceSize(testSliceSize), gramdavtest.WithClientWait(300*time.Millisecond))
+	old := randomBytes(9, 100<<10)
+	rc.MustRun(t, "copy", writeLocal(t, map[string][]byte{"big.bin": old}), "alice:media")
+	var (
+		posts atomic.Int64
+		hold  atomic.Bool
+	)
+	hold.Store(true)
+	// Telegram posts three slices of the new content, then nothing until
+	// gramDAV stops.
+	holdSendDocument(s, func() bool { return posts.Add(1) > 3 && hold.Load() }, nil)
+	local := writeLocal(t, map[string][]byte{"big.bin": randomBytes(10, chunkedSize)})
+	done := make(chan error, 1)
+	go func() {
+		_, err := rc.Run("copy", local, "alice:media", "--low-level-retries", "100")
+		done <- err
+	}()
+	eventually(t, "the upload is held up", func() bool { return posts.Load() > 3 })
+
+	hold.Store(false)
+	s.Restart(t)
+
+	if err := <-done; err == nil {
+		t.Fatal("rclone's upload survived the restart")
+	}
+	if got := s.Do(t, "GET", davPath("alice", "media/big.bin"), &alice, nil, ""); got.Body != string(old) {
+		t.Errorf("after the restart, GET returns %d bytes, want the old file's %d", len(got.Body), len(old))
+	}
+	eventually(t, "the interrupted upload's messages are deleted", func() bool { return messageCount(s) == 1 })
+	expectEmptySpool(t, s)
+
+	rc.MustRun(t, "copy", local, "alice:media")
+
+	rc.MustRun(t, "check", "--download", local, "alice:media")
+	if got, want := messageCount(s), 1+slicesOf(chunkedSize); got != want {
+		t.Errorf("storage channels hold %d messages, want the old file's and one per slice of the new one: %d", got, want)
+	}
+	expectEmptySpool(t, s)
+}
+
 // uploadPath is the path of name in the upload directory dir of user.
 func uploadPath(user, dir, name string) string {
 	return "/dav/uploads/" + user + "/" + dir + "/" + name
