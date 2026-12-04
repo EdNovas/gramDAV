@@ -3,6 +3,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -321,6 +322,61 @@ func TestRcloneReadsAFileToTheEndAfterEveryWorkerWasFloodWaitedTooLongMidway(t *
 	}
 	if gets.Load() < 2 {
 		t.Errorf("rclone sent %d GETs, want the first broken off and the file read again", gets.Load())
+	}
+}
+
+func TestWithMultiWorkerReadsBothWorkersFetchBlocksOfOneReadAndWithoutThemOnlyOne(t *testing.T) {
+	for _, multi := range []bool{true, false} {
+		t.Run(fmt.Sprintf("multi_worker=%v", multi), func(t *testing.T) {
+			s, alice, _ := startWithStorage(t, withRead(func(r *config.Read) { r.MultiWorker = multi }))
+			data := randomBytes(10, 20<<20)
+			path := davPath("alice", "film.mkv")
+			expectStatus(t, s.Do(t, "PUT", path, &alice, nil, string(data)), http.StatusCreated, "PUT")
+			blocks := watchBlockRequests(s, latency(20*time.Millisecond))
+
+			if status, body, err := get(t, s, alice, path, nil); status != http.StatusOK || err != nil || !bytes.Equal(body, data) {
+				t.Fatalf("GET: status %d, %d bytes, read error %v; want 200 and the file", status, len(body), err)
+			}
+
+			blocks.mu.Lock()
+			defer blocks.mu.Unlock()
+			readers := len(blocks.peak)
+			if want := map[bool]int{true: 2, false: 1}[multi]; readers != want {
+				t.Errorf("%d Workers fetched blocks of the read, want %d", readers, want)
+			}
+		})
+	}
+}
+
+func TestWithMultiWorkerReadsASlowBlockRequestIsSentAgainWithTheOtherWorker(t *testing.T) {
+	const resendAfter = 300 * time.Millisecond
+	s, alice, _ := startWithStorage(t, withRead(func(r *config.Read) {
+		r.MultiWorker, r.ResendAfter = true, config.Duration(resendAfter)
+	}))
+	data := randomBytes(11, 20<<20)
+	path := davPath("alice", "film.mkv")
+	expectStatus(t, s.Do(t, "PUT", path, &alice, nil, string(data)), http.StatusCreated, "PUT")
+	// Every block request of w1 takes 20 seconds: only resends with w2
+	// get its blocks quickly.
+	slowPhone := s.Phone("w1")
+	s.Telegram.Intercept(func(ctx context.Context, c fake.Call) error {
+		if c.Method != fake.MethodGetFile || c.Phone != slowPhone {
+			return nil
+		}
+		return latency(20*time.Second)(ctx)
+	})
+
+	start := time.Now()
+	body, stall := timedGet(t, s, alice, path)
+
+	if !bytes.Equal(body, data) {
+		t.Fatalf("read %d bytes that differ from the %d written", len(body), len(data))
+	}
+	if stall > 4*resendAfter {
+		t.Errorf("the read stood still for up to %v, want about the resend threshold %v", stall, resendAfter)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("the read took %v", took)
 	}
 }
 

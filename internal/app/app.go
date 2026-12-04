@@ -173,6 +173,7 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		IdleTimeout:        time.Duration(cfg.Upload.IdleTimeout),
 		ReadAhead:          cfg.Read.ReadAhead,
 		ResendAfter:        time.Duration(cfg.Read.ResendAfter),
+		MultiWorkerReads:   cfg.Read.MultiWorker,
 		Now:                opts.Now,
 		Log:                log,
 	})

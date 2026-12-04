@@ -57,6 +57,9 @@ type Read struct {
 	// ResendAfter is how long a block request may take before it is sent
 	// again on another connection; the first answer wins.
 	ResendAfter Duration `toml:"resend_after"`
+	// MultiWorker spreads the blocks of each read stream over every Worker
+	// that is not flood-waited, instead of one Worker at a time.
+	MultiWorker bool `toml:"multi_worker"`
 }
 
 // Upload is the [upload] section: chunked uploads (ADR-0004).

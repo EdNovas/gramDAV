@@ -356,7 +356,7 @@ func (r *Reader) fetch(ctx context.Context, n int, k blockKey) ([]byte, error) {
 	results := make(chan result)
 	var inFlight []*worker.Worker
 	send := func() error {
-		w, err := r.worker(ctx)
+		w, err := r.worker(ctx, n, inFlight)
 		if err != nil {
 			return err
 		}
@@ -471,15 +471,26 @@ func (r *Reader) open(k blockKey) error {
 	return nil
 }
 
-// worker returns the Worker to fetch a block with: the stream's, which the
-// scheduler replaces once it is flood-waited (a flood-waited Worker gets no
-// reads).
-func (r *Reader) worker(ctx context.Context) (*worker.Worker, error) {
+// worker returns the Worker to fetch the stream's nth block with, from
+// those the stream holds: one, which the scheduler replaces once it is
+// flood-waited (a flood-waited Worker gets no reads), or, with
+// Options.MultiWorkerReads, every one it can get, taking turns. One that
+// avoid does not list comes first: a resend goes to another Worker if the
+// stream has one.
+func (r *Reader) worker(ctx context.Context, n int, avoid []*worker.Worker) (*worker.Worker, error) {
+	if r.f.s.o.MultiWorkerReads {
+		r.stream.Widen()
+	}
 	ws, err := r.stream.Workers(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return ws[0], nil
+	for i := range ws {
+		if w := ws[(n+i)%len(ws)]; !slices.Contains(avoid, w) {
+			return w, nil
+		}
+	}
+	return ws[n%len(ws)], nil
 }
 
 // floodWaited tells the scheduler when err is a flood wait of w's.

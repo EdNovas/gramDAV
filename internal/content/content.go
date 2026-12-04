@@ -81,6 +81,9 @@ type Options struct {
 	// ResendAfter is how long a block request may take before it is sent
 	// again; default DefaultResendAfter (config read.resend_after).
 	ResendAfter time.Duration
+	// MultiWorkerReads spreads each read stream's blocks over every Worker
+	// that can serve it (config read.multi_worker).
+	MultiWorkerReads bool
 	// Now is the clock; default time.Now.
 	Now func() time.Time
 	Log *slog.Logger

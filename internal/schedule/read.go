@@ -79,6 +79,27 @@ func (rs *ReadStream) Workers(ctx context.Context) ([]*worker.Worker, error) {
 	return rs.usable(), nil
 }
 
+// Widen adds to the stream every other member of its channel that can
+// serve it now: not flood-waited, and serving fewer streams than its
+// read_streams. It does not wait. For multi-Worker reads.
+func (rs *ReadStream) Widen() {
+	s := rs.s
+	m := members(s.o.Workers(), rs.ch)
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rs.closed {
+		return
+	}
+	for _, w := range m {
+		st := s.stateLocked(w)
+		if !st.floodUntil.After(now) && st.reading < s.o.Config.ReadStreams(w.Name) && !slices.Contains(rs.held, w) {
+			st.reading++
+			rs.held = append(rs.held, w)
+		}
+	}
+}
+
 // Close lets go of the stream's Workers. Closing it again does nothing.
 func (rs *ReadStream) Close() {
 	s := rs.s
