@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"gramdav/internal/config"
 )
@@ -28,6 +29,9 @@ func TestExampleConfigLoads(t *testing.T) {
 	}
 	if got := cfg.SliceSize("premium-worker"); got != 3000<<20 {
 		t.Errorf("premium-worker slice size = %v, want 3000 MiB", got)
+	}
+	if cfg.Backup.Dir == "" || cfg.Backup.Retention != config.Duration(14*24*time.Hour) {
+		t.Errorf("backup = %+v, want the example's directory and 14-day retention", cfg.Backup)
 	}
 }
 
@@ -68,6 +72,35 @@ func TestPlainPutLimitAndChannelMessageCapDefaultAndCanBeSet(t *testing.T) {
 	}
 	if _, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n[channels]\nmax_messages = 0\n"); err == nil {
 		t.Error("max_messages = 0 was accepted")
+	}
+}
+
+func TestBackupsDefaultToEverySixHoursKeptFourteenDays(t *testing.T) {
+	cfg, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := cfg.Backup
+	if time.Duration(b.Interval) != 6*time.Hour || time.Duration(b.Retention) != 14*24*time.Hour || b.PgDump != "pg_dump" || b.Dir != "" {
+		t.Errorf("backup defaults %+v; want every 6h, kept 14 days, pg_dump from PATH, no directory", b)
+	}
+
+	cfg, err = load(t, base+"[webdav]\nquota = \"1 TiB\"\n[backup]\ndir = \"backups\"\ninterval = \"90m\"\nretention = \"1d12h\"\npg_dump = \"/usr/lib/postgresql/17/bin/pg_dump\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = cfg.Backup
+	if time.Duration(b.Interval) != 90*time.Minute || time.Duration(b.Retention) != 36*time.Hour || b.PgDump != "/usr/lib/postgresql/17/bin/pg_dump" {
+		t.Errorf("backup %+v; want every 90m, kept 36h, the given pg_dump", b)
+	}
+	if !filepath.IsAbs(b.Dir) || filepath.Base(b.Dir) != "backups" {
+		t.Errorf("backup dir = %q, want an absolute path resolved against the config directory", b.Dir)
+	}
+
+	for _, bad := range []string{`interval = "0s"`, `retention = "-1d"`, `retention = "two weeks"`, `interval = "6"`, `pg_dump = ""`} {
+		if _, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n[backup]\n"+bad+"\n"); err == nil {
+			t.Errorf("[backup] %s was accepted", bad)
+		}
 	}
 }
 
