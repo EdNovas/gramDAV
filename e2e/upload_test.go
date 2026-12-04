@@ -17,6 +17,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"gramdav/internal/config"
 	"gramdav/internal/gramdavtest"
 	"gramdav/internal/telegram/fake"
 )
@@ -342,6 +343,22 @@ func TestARestartDuringAnOverwriteKeepsTheOldFileCleansUpAndRcloneUploadsItAgain
 		t.Errorf("storage channels hold %d messages, want the old file's and one per slice of the new one: %d", got, want)
 	}
 	expectEmptySpool(t, s)
+}
+
+func TestAnUploadNoRequestTouchesForTheIdleTimeoutIsCancelled(t *testing.T) {
+	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize), gramdavtest.WithConfig(func(c *config.Config) {
+		c.Upload.IdleTimeout = config.Duration(500 * time.Millisecond)
+	}))
+	data := randomBytes(11, 2*testSliceBytes+1)
+	expectStatus(t, s.Do(t, "MKCOL", uploadPath("alice", "up", ""), &alice, nil, ""), http.StatusCreated, "MKCOL")
+	expectStatus(t, s.Do(t, "PUT", uploadPath("alice", "up", chunk(0, len(data)-1)), &alice, nil, string(data)),
+		http.StatusCreated, "PUT")
+	eventually(t, "two slices are posted", func() bool { return messageCount(s) == 2 })
+
+	eventually(t, "the idle upload's messages are deleted", func() bool { return messageCount(s) == 0 })
+
+	expectEmptySpool(t, s)
+	expectStatus(t, moveUpload(t, s, alice, "up", "a.bin", nil), http.StatusConflict, "MOVE of the idle upload")
 }
 
 // uploadPath is the path of name in the upload directory dir of user.
