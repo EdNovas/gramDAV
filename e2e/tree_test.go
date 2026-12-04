@@ -87,6 +87,54 @@ func TestTouchCreatesEmptyFileWithModTime(t *testing.T) {
 	}
 }
 
+func TestMovetoRenamesFileAndKeepsModTime(t *testing.T) {
+	_, rc := startWithRclone(t)
+	rc.MustRun(t, "touch", "-t", "2024-01-02T03:04:05", "alice:inbox/a.txt")
+	rc.MustRun(t, "mkdir", "alice:archive")
+
+	rc.MustRun(t, "moveto", "alice:inbox/a.txt", "alice:archive/b.txt")
+
+	entries := lsjson(t, rc, "alice:", "-R")
+	assertPaths(t, entries, "archive/", "archive/b.txt", "inbox/")
+	want := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
+	if e := entries[1]; !e.ModTime.Equal(want) {
+		t.Errorf("archive/b.txt modtime = %v, want %v", e.ModTime, want)
+	}
+}
+
+func TestMoveMovesWholeDirectory(t *testing.T) {
+	_, rc := startWithRclone(t)
+	rc.MustRun(t, "touch", "alice:shows/s01/e01.mkv")
+	rc.MustRun(t, "touch", "alice:shows/notes.txt")
+	rc.MustRun(t, "mkdir", "alice:library")
+
+	rc.MustRun(t, "move", "alice:shows", "alice:library/shows")
+
+	assertPaths(t, lsjson(t, rc, "alice:", "-R"),
+		"library/", "library/shows/", "library/shows/notes.txt", "library/shows/s01/", "library/shows/s01/e01.mkv")
+}
+
+func TestRmdirRemovesEmptyDirectory(t *testing.T) {
+	_, rc := startWithRclone(t)
+	rc.MustRun(t, "mkdir", "alice:keep")
+	rc.MustRun(t, "mkdir", "alice:gone")
+
+	rc.MustRun(t, "rmdir", "alice:gone")
+
+	assertPaths(t, lsjson(t, rc, "alice:", "-R"), "keep/")
+}
+
+func TestPurgeRemovesDirectoryAndEverythingInIt(t *testing.T) {
+	_, rc := startWithRclone(t)
+	rc.MustRun(t, "touch", "alice:old/a/1.txt")
+	rc.MustRun(t, "touch", "alice:old/2.txt")
+	rc.MustRun(t, "touch", "alice:keep.txt")
+
+	rc.MustRun(t, "purge", "alice:old")
+
+	assertPaths(t, lsjson(t, rc, "alice:", "-R"), "keep.txt")
+}
+
 func TestTouchExistingFileChangesItsModTime(t *testing.T) {
 	_, rc := startWithRclone(t)
 	rc.MustRun(t, "touch", "-t", "2024-01-02T03:04:05", "alice:empty.txt")

@@ -22,6 +22,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"gramdav/internal/db"
 )
 
 // Path is a path in the tree as its components, root first. The root
@@ -48,6 +50,14 @@ var (
 	// ErrNoParent means the parent of the path does not exist or is a file.
 	ErrNoParent = errors.New("parent directory does not exist")
 	ErrIsDir    = errors.New("is a directory")
+	// ErrRoot means the operation cannot apply to the root directory.
+	ErrRoot = errors.New("not allowed on the root directory")
+	// ErrDestinationExists means a move without overwrite found the
+	// destination taken.
+	ErrDestinationExists = errors.New("destination already exists")
+	// ErrIntoItself means a move's destination is its source, inside its
+	// source, or one of its source's ancestors.
+	ErrIntoItself = errors.New("cannot move into itself, inside itself, or over its own parent")
 )
 
 // Store is the directory tree in PostgreSQL.
@@ -231,6 +241,100 @@ func (s *Store) SetModTime(ctx context.Context, p Path, mtime time.Time) error {
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound // deleted meanwhile
+	}
+	return nil
+}
+
+// Move renames and/or moves src to dst. Moving a directory updates one row,
+// whatever it contains. If dst exists it is replaced (with everything in it)
+// when overwrite is set, and the move fails with ErrDestinationExists
+// otherwise. replaced reports whether something was replaced.
+func (s *Store) Move(ctx context.Context, src, dst Path, overwrite bool) (replaced bool, err error) {
+	if len(src) == 0 || len(dst) == 0 {
+		return false, ErrRoot
+	}
+	err = s.restructure(ctx, func(tx pgx.Tx) error {
+		ls, err := resolve(ctx, tx, src)
+		if err != nil {
+			return err
+		}
+		if !ls.found() {
+			return ErrNotFound
+		}
+		node := ls.target()
+		ld, err := resolve(ctx, tx, dst)
+		if err != nil {
+			return err
+		}
+		parent, ok := ld.parentDir()
+		if !ok {
+			return ErrNoParent
+		}
+		if ld.contains(node) {
+			return ErrIntoItself
+		}
+		if ld.found() {
+			old := ld.target()
+			if ls.contains(old) {
+				return ErrIntoItself
+			}
+			if !overwrite {
+				return ErrDestinationExists
+			}
+			if err := deleteSubtree(ctx, tx, old); err != nil {
+				return err
+			}
+			replaced = true
+		}
+		_, err = tx.Exec(ctx, "UPDATE nodes SET parent_id = $2, name = $3 WHERE id = $1", node.id, parent.id, dst.name())
+		if err != nil {
+			return fmt.Errorf("move node: %w", err)
+		}
+		return nil
+	})
+	return replaced, err
+}
+
+// Delete deletes p and, if it is a directory, everything in it, in one
+// statement.
+func (s *Store) Delete(ctx context.Context, p Path) error {
+	if len(p) == 0 {
+		return ErrRoot
+	}
+	return s.restructure(ctx, func(tx pgx.Tx) error {
+		l, err := resolve(ctx, tx, p)
+		if err != nil {
+			return err
+		}
+		if !l.found() {
+			return ErrNotFound
+		}
+		return deleteSubtree(ctx, tx, l.target())
+	})
+}
+
+// restructure runs f in a transaction holding the tree lock; see the
+// package comment.
+func (s *Store) restructure(ctx context.Context, f func(pgx.Tx) error) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", db.LockTree); err != nil {
+			return fmt.Errorf("lock tree: %w", err)
+		}
+		return f(tx)
+	})
+}
+
+// deleteSubtree deletes n and everything under it in one statement.
+func deleteSubtree(ctx context.Context, q querier, n Node) error {
+	_, err := q.Exec(ctx, `
+		WITH RECURSIVE subtree (id) AS (
+		    SELECT $1::bigint
+		  UNION ALL
+		    SELECT c.id FROM nodes c JOIN subtree s ON c.parent_id = s.id
+		)
+		DELETE FROM nodes WHERE id IN (SELECT id FROM subtree)`, n.id)
+	if err != nil {
+		return fmt.Errorf("delete: %w", err)
 	}
 	return nil
 }

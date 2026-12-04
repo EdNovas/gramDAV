@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -106,6 +107,10 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) string {
 		h.proppatch(req)
 	case "PATCH":
 		h.patch(req)
+	case "MOVE":
+		h.move(req)
+	case "DELETE":
+		h.delete(req)
 	default:
 		w.Header().Set("Allow", allowed)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -113,7 +118,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) string {
 	return cred.Name
 }
 
-const allowed = "OPTIONS, PROPFIND, PROPPATCH, MKCOL, PUT, PATCH"
+const allowed = "OPTIONS, PROPFIND, PROPPATCH, MKCOL, PUT, PATCH, MOVE, DELETE"
 
 func isReadMethod(m string) bool {
 	switch m {
@@ -142,6 +147,10 @@ func (h *Handler) fail(q *request, err error) {
 		http.Error(q.w, err.Error(), http.StatusConflict)
 	case errors.Is(err, tree.ErrExists), errors.Is(err, tree.ErrIsDir):
 		http.Error(q.w, err.Error(), http.StatusMethodNotAllowed)
+	case errors.Is(err, tree.ErrDestinationExists):
+		http.Error(q.w, err.Error(), http.StatusPreconditionFailed)
+	case errors.Is(err, tree.ErrRoot), errors.Is(err, tree.ErrIntoItself):
+		http.Error(q.w, err.Error(), http.StatusForbidden)
 	default:
 		h.internalError(q.w, q.r, err)
 	}
@@ -293,6 +302,68 @@ func (h *Handler) patch(q *request) {
 	}
 	q.w.Header().Set("OC-Checksum", "SHA1:"+sum)
 	q.w.WriteHeader(http.StatusOK)
+}
+
+// move renames or moves a file or directory. Overwrite defaults to T.
+func (h *Handler) move(q *request) {
+	dst, ok := h.destination(q)
+	if !ok {
+		return
+	}
+	overwrite := true
+	switch q.r.Header.Get("Overwrite") {
+	case "", "T":
+	case "F":
+		overwrite = false
+	default:
+		http.Error(q.w, "Overwrite must be T or F", http.StatusBadRequest)
+		return
+	}
+	replaced, err := h.Tree.Move(q.r.Context(), q.path.path, dst, overwrite)
+	if err != nil {
+		h.fail(q, err)
+		return
+	}
+	if replaced {
+		q.w.WriteHeader(http.StatusNoContent)
+	} else {
+		q.w.WriteHeader(http.StatusCreated)
+	}
+}
+
+// destination parses the Destination header. It must name a path under the
+// same /dav/files/<user>/ as the request; scheme and host are not checked
+// because a reverse proxy may rewrite them.
+func (h *Handler) destination(q *request) (tree.Path, bool) {
+	raw := q.r.Header.Get("Destination")
+	if raw == "" {
+		http.Error(q.w, "Destination header is required", http.StatusBadRequest)
+		return nil, false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		http.Error(q.w, "malformed Destination header", http.StatusBadRequest)
+		return nil, false
+	}
+	p, ok, err := parseDAVPath(u.EscapedPath())
+	if !ok || p.space != "files" || p.user != q.cred.Name {
+		http.Error(q.w, "Destination must be under "+href(q.cred.Name, nil, true), http.StatusForbidden)
+		return nil, false
+	}
+	if err != nil {
+		http.Error(q.w, "malformed Destination path", http.StatusBadRequest)
+		return nil, false
+	}
+	return p.path, true
+}
+
+// delete removes a file, or a directory with everything in it.
+func (h *Handler) delete(q *request) {
+	if err := h.Tree.Delete(q.r.Context(), q.path.path); err != nil {
+		h.fail(q, err)
+		return
+	}
+	q.w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) mkcol(q *request) {
