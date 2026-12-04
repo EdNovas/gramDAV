@@ -20,8 +20,9 @@
 // error, on any method of any account), [Telegram.RevokeSessions] and
 // [Telegram.Ban], and change the world with [Telegram.SetPremium],
 // [Telegram.SetUploadMaxParts] and [Telegram.ExpireFileReferences], and
-// damage stored content with [Telegram.DeleteMessage] and
-// [Telegram.CorruptByte]. To
+// damage stored content with [Telegram.DeleteMessage],
+// [Telegram.CorruptByte] and [Telegram.TruncateDocument], or reads of it
+// with [Telegram.ShortenReads]. To
 // extend the fake for a new test, add a method on Telegram that changes or
 // inspects state under t.mu; keep the Telegram rule it models documented
 // here.
@@ -102,6 +103,7 @@ type Telegram struct {
 	uploads      map[uploadKey]*upload
 	documents    map[int64]*document
 	refEpoch     int // bumped by ExpireFileReferences
+	shortReads   int // GetFile calls ShortenReads still shortens
 }
 
 type account struct {
@@ -701,7 +703,12 @@ func (c *client) GetFile(ctx context.Context, loc telegram.Document, offset int6
 	if offset >= int64(len(doc.data)) {
 		return []byte{}, nil
 	}
-	return bytes.Clone(doc.data[offset:min(offset+int64(limit), int64(len(doc.data)))]), nil
+	data := doc.data[offset:min(offset+int64(limit), int64(len(doc.data)))]
+	if c.t.shortReads > 0 && len(data) > 1 {
+		c.t.shortReads--
+		data = data[:len(data)/2]
+	}
+	return bytes.Clone(data), nil
 }
 
 func (c *client) DeleteMessages(ctx context.Context, ch telegram.Channel, ids []int) error {
@@ -781,6 +788,30 @@ func (t *Telegram) CorruptByte(channelID int64, id int, offset int64) {
 		panic(fmt.Sprintf("fake telegram: no message %d in channel %d", id, channelID))
 	}
 	t.documents[x.messages[id].doc].data[offset] ^= 0xff
+}
+
+// TruncateDocument cuts the document of a message to its first size bytes,
+// as damage on Telegram's side would: fetching the message reports the new
+// size, and reads get only those bytes.
+func (t *Telegram) TruncateDocument(channelID int64, id int, size int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	x := t.channels[channelID]
+	if x == nil || x.messages[id] == nil {
+		panic(fmt.Sprintf("fake telegram: no message %d in channel %d", id, channelID))
+	}
+	doc := t.documents[x.messages[id].doc]
+	doc.data = doc.data[:size]
+}
+
+// ShortenReads makes the next n GetFile calls that return more than a byte
+// return only the first half of it, as a glitch on Telegram's side might;
+// the documents stay as they are. n replaces what is left of an earlier
+// call's.
+func (t *Telegram) ShortenReads(n int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.shortReads = n
 }
 
 func (c *client) Close() error {

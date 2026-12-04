@@ -125,8 +125,11 @@ var (
 	// stayed busy for Options.Wait.
 	ErrNoWorkerFree = schedule.ErrNoWorkerFree
 	// ErrSliceLost means a slice's message no longer exists or holds no
-	// document.
+	// document, or not the one the slice stored.
 	ErrSliceLost = errors.New("a slice of the file is lost from its storage channel")
+	// ErrShortRead means Telegram returned fewer bytes of a slice than its
+	// document holds, again and again, although the document is whole.
+	ErrShortRead = errors.New("Telegram returned fewer bytes of a slice than it holds; try again")
 	// ErrShuttingDown means gramDAV is stopping; the client should try again.
 	ErrShuttingDown = errors.New("gramDAV is shutting down; try again")
 )

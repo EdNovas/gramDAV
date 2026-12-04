@@ -147,6 +147,42 @@ func TestReadingADamagedFileFailsAndOtherFilesStillRead(t *testing.T) {
 	}
 }
 
+func TestReadFindingASliceDocumentShorterThanItsSliceMarksTheFileDamaged(t *testing.T) {
+	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize))
+	film := putFile(t, s, alice, "film.mkv", randomBytes(1, 2*testSliceBytes))
+	s.Telegram.TruncateDocument(film[1].channel, film[1].id, 1000)
+
+	resp := s.Do(t, "GET", davPath("alice", "film.mkv"), &alice,
+		map[string]string{"Range": fmt.Sprintf("bytes=%d-%d", testSliceBytes, testSliceBytes+99)}, "")
+
+	expectStatus(t, resp, http.StatusGone, "GET of a range in a slice whose document Telegram now holds only in part")
+	expectDamaged(t, s, map[string]map[string]string{"/film.mkv": {"SLICES": "2", "LOST": "2"}})
+}
+
+func TestAShortReadWhoseDocumentIsWholeIsTriedAgainAndMarksNothingLost(t *testing.T) {
+	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize))
+	data := randomBytes(1, 2*testSliceBytes)
+	putFile(t, s, alice, "film.mkv", data)
+	path := davPath("alice", "film.mkv")
+
+	// Once: the read goes on.
+	s.Telegram.ShortenReads(1)
+	if got := s.Do(t, "GET", path, &alice, nil, ""); got.Status != http.StatusOK || got.Body != string(data) {
+		t.Errorf("GET after one short read: status %d, %d bytes; want 200 and the %d written", got.Status, len(got.Body), len(data))
+	}
+	// Again and again: rclone is told to try again later (5xx), not that
+	// the file is damaged.
+	s.Telegram.ShortenReads(1000)
+	expectStatus(t, s.Do(t, "GET", path, &alice, map[string]string{"Range": "bytes=0-99"}, ""), http.StatusServiceUnavailable,
+		"GET while every read comes back short")
+	s.Telegram.ShortenReads(0)
+
+	expectDamaged(t, s, nil)
+	if got := s.Do(t, "GET", path, &alice, nil, ""); got.Status != http.StatusOK || got.Body != string(data) {
+		t.Errorf("GET once reads are whole again: status %d, %d bytes; want 200 and the %d written", got.Status, len(got.Body), len(data))
+	}
+}
+
 func TestReadFindingASliceMessageGoneMarksTheFileDamaged(t *testing.T) {
 	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize))
 	film := putFile(t, s, alice, "film.mkv", randomBytes(1, 2*testSliceBytes))

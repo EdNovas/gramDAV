@@ -209,7 +209,7 @@ func (h *Handler) failContent(q *request, err error) bool {
 		http.Error(q.w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, content.ErrTimeout), errors.Is(err, content.ErrNoWorker),
 		errors.Is(err, content.ErrNoWorkerFree), errors.Is(err, content.ErrSpoolFull),
-		errors.Is(err, content.ErrShuttingDown):
+		errors.Is(err, content.ErrShuttingDown), errors.Is(err, content.ErrShortRead):
 		http.Error(q.w, err.Error(), http.StatusServiceUnavailable)
 	case isAuthLost(err):
 		// The Worker is disabled now; another one may take the retry.

@@ -25,7 +25,8 @@ import (
 const maxRefreshes = 3
 
 // maxAttempts is how many requests for one block may be in flight at once:
-// the first one and its resends.
+// the first one and its resends. It is also how often a block is requested
+// again after short reads (ErrShortRead) before the read fails.
 const maxAttempts = 3
 
 // Defaults of the read options (spec: 读取).
@@ -385,9 +386,12 @@ func (r *Reader) fetchBlock(ctx context.Context, n int, k blockKey, b *BlockRead
 		err  error
 	}
 	results := make(chan result)
-	var inFlight []*worker.Worker
-	send := func() error {
-		w, err := r.worker(ctx, n, inFlight)
+	var (
+		inFlight []*worker.Worker
+		short    int // short reads so far
+	)
+	send := func(avoid ...*worker.Worker) error {
+		w, err := r.worker(ctx, n, append(avoid, inFlight...))
 		if err != nil {
 			return err
 		}
@@ -422,6 +426,15 @@ func (r *Reader) fetchBlock(ctx context.Context, n int, k blockKey, b *BlockRead
 				}
 				continue
 			}
+			if errors.Is(res.err, ErrShortRead) && short < maxAttempts {
+				// Telegram still holds the whole document: ask again,
+				// another Worker if the stream has one.
+				short++
+				if err := send(res.w); err != nil && len(inFlight) == 0 {
+					return nil, err
+				}
+				continue
+			}
 			if len(inFlight) == 0 {
 				return nil, res.err
 			}
@@ -437,21 +450,18 @@ func (r *Reader) fetchBlock(ctx context.Context, n int, k blockKey, b *BlockRead
 }
 
 // attempt fetches block k with w, from the first location of its slice that
-// still exists. It fails with ErrSliceLost when the document is shorter than
-// the slice must store.
+// still exists. When Telegram returns fewer bytes than the block holds, it
+// fails with ErrSliceLost if the document is no longer what the slice
+// stored, else with ErrShortRead.
 func (r *Reader) attempt(ctx context.Context, w *worker.Worker, k blockKey) ([]byte, error) {
 	sl := r.f.layout.Slices[k.slice]
-	want := min(telegram.MaxGetFileLimit, r.f.storedSize(k.slice)-k.off)
 	var errs []error
 	for _, loc := range sl.Locations {
-		data, err := r.getFileAt(ctx, w, loc, k.off)
+		data, err := r.getFileAt(ctx, w, loc, k)
 		if err == nil {
-			if int64(len(data)) < want {
-				return nil, fmt.Errorf("slice %d: Telegram returned %d bytes at offset %d, want %d: %w", k.slice, len(data), k.off, want, ErrSliceLost)
-			}
-			return data[:want], nil
+			return data, nil
 		}
-		errs = append(errs, err)
+		errs = append(errs, fmt.Errorf("slice %d: %w", k.slice, err))
 		if !errors.Is(err, ErrSliceLost) {
 			break
 		}
@@ -459,7 +469,8 @@ func (r *Reader) attempt(ctx context.Context, w *worker.Worker, k blockKey) ([]b
 	return nil, errors.Join(errs...)
 }
 
-func (r *Reader) getFileAt(ctx context.Context, w *worker.Worker, loc tree.Location, off int64) ([]byte, error) {
+// getFileAt fetches block k with w from the message at loc.
+func (r *Reader) getFileAt(ctx context.Context, w *worker.Worker, loc tree.Location, k blockKey) ([]byte, error) {
 	c, ok := r.f.channels[loc.ChannelID]
 	if !ok {
 		return nil, fmt.Errorf("storage channel %d is unknown", loc.ChannelID)
@@ -473,7 +484,7 @@ func (r *Reader) getFileAt(ctx context.Context, w *worker.Worker, loc tree.Locat
 		if err != nil {
 			return nil, err
 		}
-		data, err := w.Client().GetFile(ctx, doc, off, telegram.MaxGetFileLimit)
+		data, err := w.Client().GetFile(ctx, doc, k.off, telegram.MaxGetFileLimit)
 		if errors.Is(err, telegram.ErrFileReferenceExpired) && refreshes < maxRefreshes {
 			r.forget(w, loc, doc)
 			continue
@@ -482,8 +493,33 @@ func (r *Reader) getFileAt(ctx context.Context, w *worker.Worker, loc tree.Locat
 			r.f.s.floodWaited(w, err)
 			return nil, fmt.Errorf("Worker %s: read message %d of channel %q: %w", w.Name, loc.MessageID, c.Title, err)
 		}
-		return data, nil
+		want := min(telegram.MaxGetFileLimit, r.f.storedSize(k.slice)-k.off)
+		if int64(len(data)) < want {
+			return nil, r.shortRead(ctx, w, tc, loc, doc, k.slice,
+				fmt.Sprintf("Telegram returned %d bytes at offset %d, want %d", len(data), k.off, want))
+		}
+		return data[:want], nil
 	}
+}
+
+// shortRead finds out why Telegram returned fewer bytes of doc, the
+// document of slice i's message at loc as w sees it, than a block holds
+// (what): it fetches the message again. If the message is gone, or its
+// document is no longer as large as the slice stored, the slice is lost
+// there: it records that and returns ErrSliceLost. Otherwise the document
+// is whole, and it returns ErrShortRead: the block is asked for again.
+func (r *Reader) shortRead(ctx context.Context, w *worker.Worker, tc telegram.Channel, loc tree.Location, doc telegram.Document, i int, what string) error {
+	r.forget(w, loc, doc)
+	fresh, err := r.document(ctx, w, tc, loc) // marks it lost if it is gone
+	if err != nil {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	c := r.f.channels[loc.ChannelID]
+	if want := r.f.storedSize(i); fresh.Size != want {
+		r.f.s.markLost(ctx, loc, c.Title)
+		return fmt.Errorf("%s; message %d of channel %q holds %d bytes, want %d: %w", what, loc.MessageID, c.Title, fresh.Size, want, ErrSliceLost)
+	}
+	return fmt.Errorf("%s from message %d of channel %q: %w", what, loc.MessageID, c.Title, ErrShortRead)
 }
 
 // open starts the read stream: the scheduler picks the Worker that fetches
