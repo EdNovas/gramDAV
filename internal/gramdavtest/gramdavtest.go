@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -49,6 +50,7 @@ type Server struct {
 
 	statements statementCounter
 	logger     *slog.Logger
+	phones     map[string]string
 }
 
 // Credential is an access credential with its password.
@@ -60,6 +62,7 @@ type Credential struct {
 type options struct {
 	configure     []func(*config.Config)
 	workerRefresh time.Duration
+	workers       []string
 }
 
 // Option changes how Start sets up the server.
@@ -74,6 +77,14 @@ func WithConfig(f func(*config.Config)) Option {
 // Telegram, Workers logged in or disabled meanwhile) every d.
 func WithWorkerRefresh(d time.Duration) Option {
 	return func(o *options) { o.workerRefresh = d }
+}
+
+// WithWorkers logs in a Worker for each name before the server starts, each
+// with its own account in the fake Telegram (see Server.Phone), and runs
+// `gramdav channel create`, so the server starts with Workers and storage
+// channels.
+func WithWorkers(names ...string) Option {
+	return func(o *options) { o.workers = append(o.workers, names...) }
 }
 
 // DefaultQuota is the quota a test server reports unless WithConfig changes it.
@@ -100,6 +111,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 		ConfigPath: filepath.Join(dir, "gramdav.toml"),
 		Telegram:   fake.New(),
 		logger:     slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelDebug})),
+		phones:     map[string]string{},
 	}
 	if err := config.Write(s.ConfigPath, cfg); err != nil {
 		t.Fatal(err)
@@ -112,6 +124,14 @@ func Start(t testing.TB, opts ...Option) *Server {
 		t.Fatal(err)
 	}
 	s.Config = loaded
+	for _, name := range o.workers {
+		s.LoginWorker(t, name)
+	}
+	if len(o.workers) > 0 {
+		if _, err := s.CLI(t, "channel", "create"); err != nil {
+			t.Fatalf("gramdav channel create: %v", err)
+		}
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	srv, err := app.Open(ctx, loaded, app.Options{
@@ -180,6 +200,28 @@ func (s *Server) AddCredential(t testing.TB, name string, readOnly bool) Credent
 		t.Fatalf("add credential %s: %v", name, err)
 	}
 	return Credential{Name: name, Password: strings.TrimSpace(out)}
+}
+
+// Phone is the phone number of the fake Telegram account behind the Worker
+// name, for fault injection such as s.Telegram.RevokeSessions(s.Phone("alice")).
+func (s *Server) Phone(worker string) string {
+	if p, ok := s.phones[worker]; ok {
+		return p
+	}
+	panic("gramdavtest: no Worker " + worker)
+}
+
+// LoginWorker adds an account to the fake Telegram and logs it in as the
+// Worker name through `gramdav worker login`. A server that is already
+// running picks the Worker up at its next Worker refresh.
+func (s *Server) LoginWorker(t testing.TB, name string) {
+	t.Helper()
+	phone := fmt.Sprintf("+1555%07d", len(s.phones)+1)
+	s.Telegram.AddAccount(fake.Account{Phone: phone})
+	if _, err := s.CLIInput(t, phone+"\n"+fake.LoginCode+"\n", "worker", "login", name); err != nil {
+		t.Fatalf("gramdav worker login %s: %v", name, err)
+	}
+	s.phones[name] = phone
 }
 
 // FilesURL is the WebDAV endpoint URL for user, without a trailing slash.

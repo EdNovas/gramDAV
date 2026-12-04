@@ -2,7 +2,9 @@ package e2e
 
 import (
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"gramdav/internal/gramdavtest"
 	"gramdav/internal/telegram/fake"
@@ -49,6 +51,50 @@ func TestChannelCreateGivesEachWorkerTwoChannelsWithEveryWorkerAsAdmin(t *testin
 	}
 	if n := len(s.Telegram.Channels()); n != 4 {
 		t.Errorf("after a second channel create Telegram has %d channels, want still 4", n)
+	}
+}
+
+func TestWorkerWhoseAuthorizationIsLostIsDisabledWithItsChannels(t *testing.T) {
+	for name, tc := range map[string]struct {
+		lose   func(f *fake.Telegram, phone string)
+		reason string
+	}{
+		"session revoked": {(*fake.Telegram).RevokeSessions, "session revoked"},
+		"account banned":  {(*fake.Telegram).Ban, "account banned"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := gramdavtest.Start(t, gramdavtest.WithWorkers("alice", "bob"), gramdavtest.WithWorkerRefresh(10*time.Millisecond))
+
+			tc.lose(s.Telegram, s.Phone("alice"))
+
+			eventually(t, "alice is listed as disabled", func() bool {
+				status := listRow(t, s, "worker", "alice")["STATUS"]
+				return strings.HasPrefix(status, "disabled") && strings.Contains(status, tc.reason)
+			})
+			expectRow(t, listRow(t, s, "worker", "bob"), map[string]string{"STATUS": "active"})
+			for _, r := range listRows(t, s, "channel") {
+				want := map[string]string{"alice": "no", "bob": "yes"}[r["CREATOR"]]
+				if r["WRITABLE"] != want {
+					t.Errorf("channel %s created by %s: WRITABLE = %q, want %q", r["TITLE"], r["CREATOR"], r["WRITABLE"], want)
+				}
+			}
+			health := s.Do(t, "GET", "/healthz", nil, nil, "")
+			if !strings.Contains(health.Body, "alice") || !strings.Contains(health.Body, tc.reason) {
+				t.Errorf("/healthz does not report alice as disabled (%s):\n%s", tc.reason, health.Body)
+			}
+		})
+	}
+}
+
+// eventually waits up to 10 seconds for cond.
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting until %s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

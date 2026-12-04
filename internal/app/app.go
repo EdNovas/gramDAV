@@ -152,8 +152,20 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 			http.Error(w, "database unavailable", http.StatusServiceUnavailable)
 			return
 		}
+		infos, err := worker.List(ctx, pool, cfg)
+		if err != nil {
+			log.Warn("health check: list Workers", "err", err)
+			http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprintln(w, "ok")
+		fmt.Fprintf(w, "workers connected: %d\n", len(workers.Workers()))
+		for _, i := range infos {
+			if !i.Active() {
+				fmt.Fprintf(w, "worker %s disabled since %s: %s\n", i.Name, i.DisabledAt.UTC().Format(time.RFC3339), i.DisabledReason)
+			}
+		}
 	})
 	return &Server{pool: pool, log: log, handler: mux, workers: workers, stop: stop, done: done}, nil
 }
