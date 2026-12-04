@@ -504,3 +504,34 @@ func TestMetricsReportTheLastBackupAndWhetherBackupsFail(t *testing.T) {
 		expectMetric(t, m, 0, "gramdav_backup_last_success_timestamp_seconds")
 	})
 }
+
+func TestMetricsReportTheMessagesAndBytesOfEachStorageChannelAndWhetherItTakesNewFiles(t *testing.T) {
+	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize),
+		gramdavtest.WithConfig(func(c *config.Config) { c.Channels.MaxMessages = 3 }))
+	titles := map[int64]string{} // by Telegram ID
+	for _, ch := range s.Telegram.Channels() {
+		titles[ch.ID] = ch.Title
+	}
+	if len(titles) != 4 {
+		t.Fatalf("%d storage channels, want 4", len(titles))
+	}
+	m := scrape(t, s)
+	for _, title := range titles {
+		expectMetric(t, m, 0, "gramdav_channel_messages", "channel", title)
+		expectMetric(t, m, 0, "gramdav_channel_used_bytes", "channel", title)
+		expectMetric(t, m, 1, "gramdav_channel_writable", "channel", title)
+	}
+
+	// A file of three slices, all in one channel (ADR-0005), which is
+	// full then.
+	size := 3*testSliceBytes - 5
+	film := putFile(t, s, alice, "film.mkv", randomBytes(19, size))
+
+	m = scrape(t, s)
+	for id, title := range titles {
+		want := map[bool][3]float64{true: {3, float64(size), 0}, false: {0, 0, 1}}[id == film[0].channel]
+		expectMetric(t, m, want[0], "gramdav_channel_messages", "channel", title)
+		expectMetric(t, m, want[1], "gramdav_channel_used_bytes", "channel", title)
+		expectMetric(t, m, want[2], "gramdav_channel_writable", "channel", title)
+	}
+}

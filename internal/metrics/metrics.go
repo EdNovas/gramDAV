@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"gramdav/internal/backup"
+	"gramdav/internal/channel"
 	"gramdav/internal/config"
 	"gramdav/internal/content"
 	"gramdav/internal/integrity"
@@ -52,7 +53,7 @@ func Handler(src Sources) http.Handler {
 // collect computes every metric.
 func (src Sources) collect(ctx context.Context) ([]*family, error) {
 	var all []*family
-	for _, group := range []func(context.Context) ([]*family, error){src.workers, src.uploads, src.integrity, src.backups} {
+	for _, group := range []func(context.Context) ([]*family, error){src.workers, src.uploads, src.channels, src.integrity, src.backups} {
 		fs, err := group(ctx)
 		if err != nil {
 			return nil, err
@@ -145,6 +146,26 @@ func (src Sources) integrity(ctx context.Context) ([]*family, error) {
 			"Slice messages the last integrity check could not check because no Worker could read their storage channel.").
 			add(float64(unchecked)),
 	}, nil
+}
+
+// channels are the metrics of each storage channel.
+func (src Sources) channels(ctx context.Context) ([]*family, error) {
+	channels, err := channel.List(ctx, src.Pool)
+	if err != nil {
+		return nil, err
+	}
+	messages := gauge("gramdav_channel_messages",
+		"Slice messages gramDAV keeps in the storage channel, content in its retention period included; it takes no new files from channels.max_messages on.")
+	used := gauge("gramdav_channel_used_bytes",
+		"File bytes the storage channel's slice messages hold (without encryption overhead), content in its retention period included.")
+	writable := gauge("gramdav_channel_writable",
+		"Whether the storage channel takes new files (1): its creator is active and it holds fewer than channels.max_messages messages.")
+	for _, c := range channels {
+		messages.add(float64(c.Messages), "channel", c.Title)
+		used.add(float64(c.UsedBytes), "channel", c.Title)
+		writable.add(boolValue(c.Writable(src.Config.Channels.MaxMessages)), "channel", c.Title)
+	}
+	return []*family{messages, used, writable}, nil
 }
 
 // backups are the metrics of metadata backups.
