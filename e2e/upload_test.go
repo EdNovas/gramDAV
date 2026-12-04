@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"crypto/sha1"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -158,4 +159,26 @@ func TestMoveOfAnUnknownUploadGets409AndARepeatedMoveSucceedsForAnHour(t *testin
 	if got := s.Do(t, "GET", davPath("alice", "a.bin"), &alice, nil, ""); got.Body != string(data) {
 		t.Errorf("GET returns %d bytes that differ from the %d uploaded", len(got.Body), len(data))
 	}
+}
+
+func TestMoveWithAWrongChecksumIsRefusedKeepsTheOldFileAndLeavesNothing(t *testing.T) {
+	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize))
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "a.bin"), &alice, nil, "old content"), http.StatusCreated, "PUT old content")
+	data := randomBytes(4, 3*testSliceBytes+5)
+	expectStatus(t, s.Do(t, "MKCOL", uploadPath("alice", "up", ""), &alice, nil, ""), http.StatusCreated, "MKCOL")
+	expectStatus(t, s.Do(t, "PUT", uploadPath("alice", "up", chunk(0, len(data)-1)), &alice, nil, string(data)),
+		http.StatusCreated, "PUT")
+	wrong := fmt.Sprintf("SHA1:%x", sha1.Sum([]byte("something else")))
+
+	resp := moveUpload(t, s, alice, "up", "a.bin", map[string]string{"OC-Checksum": wrong})
+
+	expectStatus(t, resp, http.StatusBadRequest, "MOVE with a wrong OC-Checksum")
+	if got := s.Do(t, "GET", davPath("alice", "a.bin"), &alice, nil, ""); got.Body != "old content" {
+		t.Errorf("after the refused MOVE, GET returns %d bytes, want the old content", len(got.Body))
+	}
+	eventually(t, "only the old file's slice is left", func() bool { return messageCount(s) == 1 })
+	expectEmptySpool(t, s)
+	right := fmt.Sprintf("SHA1:%x", sha1.Sum(data))
+	expectStatus(t, moveUpload(t, s, alice, "up", "a.bin", map[string]string{"OC-Checksum": right}),
+		http.StatusConflict, "MOVE of the refused upload with the right checksum")
 }
