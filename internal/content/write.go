@@ -311,7 +311,7 @@ func (s *Store) deleteMessageIDs(ctx context.Context, ch channel.Channel, ids []
 		batch := ids[:min(len(ids), telegram.MaxMessagesPerCall)]
 		if err := w.Client().DeleteMessages(ctx, tc, batch); err != nil {
 			if f, ok := telegram.AsFloodWait(err); ok {
-				s.o.Schedule.FloodWait(w, f.Duration)
+				s.o.Schedule.FloodWait(w, f)
 			}
 			return fmt.Errorf("Worker %s: delete messages: %w", w.Name, err)
 		}

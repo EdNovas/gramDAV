@@ -529,7 +529,7 @@ func (r *Reader) worker(ctx context.Context, n int, avoid []*worker.Worker) (*wo
 // floodWaited tells the scheduler when err is a flood wait of w's.
 func (s *Store) floodWaited(w *worker.Worker, err error) {
 	if f, ok := telegram.AsFloodWait(err); ok {
-		s.o.Schedule.FloodWait(w, f.Duration)
+		s.o.Schedule.FloodWait(w, f)
 	}
 }
 

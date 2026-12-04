@@ -203,7 +203,7 @@ func (p *Purger) delete(ctx context.Context, ch channel.Channel, ids []int) erro
 			}
 			return nil
 		}
-		p.o.Schedule.FloodWait(w, f.Duration)
+		p.o.Schedule.FloodWait(w, f)
 		p.o.Log.Info("Telegram asks to wait before deleting more messages", "worker", w.Name, "channel", ch.Title, "wait", f.Duration)
 		t := time.NewTimer(f.Duration)
 		select {

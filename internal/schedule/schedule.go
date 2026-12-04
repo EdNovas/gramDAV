@@ -98,6 +98,9 @@ type state struct {
 	reading   int // read streams served
 	// floodUntil is when the Worker's last flood wait ends.
 	floodUntil time.Time
+	// floodWaits and premiumFloodWaits count the FLOOD_WAITs and
+	// FLOOD_PREMIUM_WAITs that began while the Worker was not waiting.
+	floodWaits, premiumFloodWaits int64
 	// uploaded is how many bytes the Worker uploaded on day.
 	day      time.Time
 	uploaded int64
@@ -128,13 +131,23 @@ func (s *Scheduler) Workers() []*worker.Worker { return s.o.Workers() }
 // same Worker (spec: 4 minutes, for uploads and for reads alike).
 func (s *Scheduler) MaxInPlaceWait() time.Duration { return s.o.MaxInPlaceWait }
 
-// FloodWait records that Telegram asked w to wait d: w gets no task until
-// then.
-func (s *Scheduler) FloodWait(w *worker.Worker, d time.Duration) {
-	until := time.Now().Add(d)
+// FloodWait records that Telegram told w to wait f.Duration: w gets no task
+// until then. A flood wait that comes while w is waiting already (requests
+// in flight at once all get it) counts once in States.
+func (s *Scheduler) FloodWait(w *worker.Worker, f *telegram.FloodWaitError) {
+	now := time.Now()
+	until := now.Add(f.Duration)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if st := s.stateLocked(w); until.After(st.floodUntil) {
+	st := s.stateLocked(w)
+	if !st.floodUntil.After(now) {
+		if f.Premium {
+			st.premiumFloodWaits++
+		} else {
+			st.floodWaits++
+		}
+	}
+	if until.After(st.floodUntil) {
 		st.floodUntil = until
 	}
 }
@@ -303,7 +316,7 @@ func (sl *Slot) Release() {
 // waiting in place: see Client) if it is short enough, else an error
 // wrapping ErrFlooded.
 func (sl *Slot) OnFloodWait(ctx context.Context, f *telegram.FloodWaitError) error {
-	sl.s.FloodWait(sl.Worker, f.Duration)
+	sl.s.FloodWait(sl.Worker, f)
 	if f.Duration > sl.s.o.MaxInPlaceWait {
 		return sl.flooded(f.Duration)
 	}

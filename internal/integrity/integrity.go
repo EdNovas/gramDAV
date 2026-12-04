@@ -273,7 +273,7 @@ func (c *Checker) getMessages(ctx context.Context, ch channel.Channel, ids []int
 		}
 		msgs, err := w.Client().GetMessages(ctx, tc, want)
 		if f, ok := telegram.AsFloodWait(err); ok {
-			c.o.Schedule.FloodWait(w, f.Duration)
+			c.o.Schedule.FloodWait(w, f)
 			c.o.Log.Info("integrity check waits for Telegram", "worker", w.Name, "channel", ch.Title, "wait", f.Duration, "err", err)
 			if err := sleep(ctx, f.Duration); err != nil {
 				return nil, err

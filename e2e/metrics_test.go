@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"regexp"
 	"slices"
@@ -12,6 +13,8 @@ import (
 
 	"gramdav/internal/config"
 	"gramdav/internal/gramdavtest"
+	"gramdav/internal/telegram"
+	"gramdav/internal/telegram/fake"
 )
 
 // scraped is one scrape of /metrics: every sample's value by its series,
@@ -215,4 +218,53 @@ func TestMetricsCountWhatEachWorkerUploadedTodayAgainstItsDailyCapAndEveryByteTr
 	if got := m.sumOver(t, "gramdav_worker_downloaded_bytes_total", "w1", "w2"); got != stored {
 		t.Errorf("the Workers downloaded %v bytes to read the file, say the metrics; it is %v bytes in Telegram", got, stored)
 	}
+}
+
+// workerOf is the Worker of w1 and w2 behind phone.
+func workerOf(s *gramdavtest.Server, phone string) string {
+	if s.Phone("w1") == phone {
+		return "w1"
+	}
+	return "w2"
+}
+
+func TestMetricsCountFloodWaitsOfEachKindOnceAndTellHowLongAWorkerStillWaits(t *testing.T) {
+	s, alice, _ := startWithStorage(t)
+	m := scrape(t, s)
+	for _, w := range []string{"w1", "w2"} {
+		for _, kind := range []string{"FLOOD_WAIT", "FLOOD_PREMIUM_WAIT"} {
+			expectMetric(t, m, 0, "gramdav_worker_flood_waits_total", "worker", w, "kind", kind)
+		}
+		expectMetric(t, m, 0, "gramdav_worker_flood_wait_seconds", "worker", w)
+	}
+	want := map[string]map[string]float64{"w1": {}, "w2": {}}
+
+	// A short flood wait while uploading, waited out in place.
+	upload := &floodOnce{n: 3, flood: &telegram.FloodWaitError{Duration: 300 * time.Millisecond}}
+	s.Telegram.Intercept(func(_ context.Context, c fake.Call) error { return upload.intercept(c) })
+	data := randomBytes(12, 3<<20+5)
+	putFile(t, s, alice, "film.mkv", data)
+	want[workerOf(s, upload.phone.Load().(string))]["FLOOD_WAIT"]++
+
+	// A long one while reading: every block request in flight with that
+	// Worker gets it, and the read goes on with the other Worker.
+	read := &floodAccount{n: 1, d: time.Hour}
+	s.Telegram.Intercept(func(_ context.Context, c fake.Call) error { return read.intercept(c) })
+	if _, body, err := get(t, s, alice, davPath("alice", "film.mkv"), nil); err != nil || !bytes.Equal(body, data) {
+		t.Fatalf("GET film.mkv: %d bytes, err %v", len(body), err)
+	}
+	waiting := workerOf(s, read.phone.Load().(string))
+	want[waiting]["FLOOD_PREMIUM_WAIT"]++
+
+	m = scrape(t, s)
+	for w, kinds := range want {
+		for _, kind := range []string{"FLOOD_WAIT", "FLOOD_PREMIUM_WAIT"} {
+			expectMetric(t, m, kinds[kind], "gramdav_worker_flood_waits_total", "worker", w, "kind", kind)
+		}
+	}
+	left, _ := m.value("gramdav_worker_flood_wait_seconds", "worker", waiting)
+	if since := time.Since(read.at.Load().(time.Time)); left > time.Hour.Seconds() || left < (time.Hour-since-time.Second).Seconds() {
+		t.Errorf("%s waits %v s more, say the metrics; it was told to wait an hour %v ago", waiting, left, since)
+	}
+	expectMetric(t, m, 0, "gramdav_worker_flood_wait_seconds", "worker", map[string]string{"w1": "w2", "w2": "w1"}[waiting])
 }

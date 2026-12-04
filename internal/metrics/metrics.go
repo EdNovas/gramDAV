@@ -73,6 +73,17 @@ func (src Sources) workers(ctx context.Context) ([]*family, error) {
 		"Bytes of upload parts Telegram accepted from the Worker since serve started; its rate is the Worker's upload speed.")
 	downloaded := counter("gramdav_worker_downloaded_bytes_total",
 		"Bytes Telegram returned to the Worker's block requests since serve started, requests sent again included; its rate is the Worker's download speed.")
+	floods := counter("gramdav_worker_flood_waits_total",
+		"Flood waits Telegram told the Worker since serve started, by kind: FLOOD_WAIT, or FLOOD_PREMIUM_WAIT (free accounts throttled). Requests in flight at once that all get one count once.")
+	floodLeft := gauge("gramdav_worker_flood_wait_seconds",
+		"Seconds the Worker must still wait for Telegram (flood wait) and gets no task; 0 when it is not waiting.")
+	now := time.Now()
+	for _, i := range infos {
+		st := states[i.ID]
+		floods.add(float64(st.FloodWaits), "worker", i.Name, "kind", "FLOOD_WAIT")
+		floods.add(float64(st.PremiumFloodWaits), "worker", i.Name, "kind", "FLOOD_PREMIUM_WAIT")
+		floodLeft.add(max(st.FloodedUntil.Sub(now), 0).Seconds(), "worker", i.Name)
+	}
 	for _, i := range infos {
 		now := "disabled"
 		switch {
@@ -92,6 +103,6 @@ func (src Sources) workers(ctx context.Context) ([]*family, error) {
 	}
 	return []*family{
 		gauge("gramdav_workers_connected", "Workers connected to Telegram and in use.").add(float64(len(connected))),
-		state, today, dailyCap, uploaded, downloaded,
+		state, today, dailyCap, uploaded, downloaded, floods, floodLeft,
 	}, nil
 }
