@@ -115,13 +115,13 @@ func TestReadOnlyCredentialWritesGet403(t *testing.T) {
 	}
 }
 
-func TestPutWithContentIsNotImplementedYet(t *testing.T) {
+func TestPutWithContentWithoutWorkersGets503AndCreatesNothing(t *testing.T) {
 	s := gramdavtest.Start(t)
 	alice := s.AddCredential(t, "alice", false)
 
 	resp := s.Do(t, "PUT", davPath("alice", "a.txt"), &alice, nil, "hello")
 
-	expectStatus(t, resp, http.StatusNotImplemented, "PUT with content")
+	expectStatus(t, resp, http.StatusServiceUnavailable, "PUT with content and no Worker")
 	if exists(t, s, alice, "a.txt") {
 		t.Error("refused PUT created the file")
 	}

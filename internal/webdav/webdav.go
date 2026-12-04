@@ -7,6 +7,9 @@
 // same tree. Read-only credentials may only use GET, HEAD, OPTIONS and
 // PROPFIND; every other method gets 403.
 //
+// File content lives in Telegram (gramdav/internal/content): PUT stores it
+// and answers once it is stored, GET and HEAD read it with byte ranges.
+//
 // /dav/uploads/<user>/ (Nextcloud chunked upload) answers 501 until ticket 05
 // implements it.
 package webdav
@@ -22,17 +25,23 @@ import (
 	"strings"
 	"time"
 
+	"gramdav/internal/channel"
+	"gramdav/internal/content"
 	"gramdav/internal/credential"
+	"gramdav/internal/telegram"
 	"gramdav/internal/tree"
 )
 
 // Handler is the WebDAV endpoint.
 type Handler struct {
 	Tree        *tree.Store
+	Content     *content.Store
 	Credentials *credential.Store
 	// Quota is the total capacity reported to clients, in bytes.
 	Quota int64
-	Log   *slog.Logger
+	// MaxPutSize is the largest file a plain PUT may store, in bytes.
+	MaxPutSize int64
+	Log        *slog.Logger
 }
 
 // request is one authenticated WebDAV request.
@@ -95,6 +104,8 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) string {
 	}
 	req := &request{w: w, r: r, cred: cred, path: p}
 	switch r.Method {
+	case "GET", "HEAD":
+		h.get(req)
 	case "OPTIONS":
 		h.options(req)
 	case "PROPFIND":
@@ -122,7 +133,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) string {
 	return cred.Name
 }
 
-const allowed = "OPTIONS, PROPFIND, PROPPATCH, MKCOL, PUT, PATCH, MOVE, DELETE"
+const allowed = "OPTIONS, GET, HEAD, PROPFIND, PROPPATCH, MKCOL, PUT, PATCH, MOVE, DELETE"
 
 func isReadMethod(m string) bool {
 	switch m {
@@ -142,9 +153,18 @@ func (h *Handler) internalError(w http.ResponseWriter, r *http.Request, err erro
 	http.Error(w, "internal server error", http.StatusInternalServerError)
 }
 
-// fail answers with the status that matches a tree error.
+// fail answers with the status that matches an error.
 func (h *Handler) fail(q *request, err error) {
+	if h.failContent(q, err) {
+		return
+	}
 	switch {
+	case errors.Is(err, channel.ErrNoneWritable):
+		http.Error(q.w, err.Error(), http.StatusInsufficientStorage)
+	case isFloodWait(err):
+		f, _ := telegram.AsFloodWait(err)
+		q.w.Header().Set("Retry-After", strconv.FormatInt(int64(f.Duration.Seconds()+1), 10))
+		http.Error(q.w, "Telegram asks to wait; try again later", http.StatusServiceUnavailable)
 	case errors.Is(err, tree.ErrNotFound):
 		http.Error(q.w, err.Error(), http.StatusNotFound)
 	case errors.Is(err, tree.ErrNoParent):
@@ -158,6 +178,11 @@ func (h *Handler) fail(q *request, err error) {
 	default:
 		h.internalError(q.w, q.r, err)
 	}
+}
+
+func isFloodWait(err error) bool {
+	_, ok := telegram.AsFloodWait(err)
+	return ok
 }
 
 func (h *Handler) options(q *request) {
@@ -391,29 +416,6 @@ func (h *Handler) mkcol(q *request) {
 		return
 	}
 	q.w.WriteHeader(http.StatusCreated)
-}
-
-// put creates or empties a file. Only empty files are stored for now: file
-// content arrives in ticket 03.
-func (h *Handler) put(q *request) {
-	if hasBody(q.r) {
-		http.Error(q.w, "storing file content is not implemented yet", http.StatusNotImplemented)
-		return
-	}
-	mtime, fromClient := ocMtime(q.r)
-	created, err := h.Tree.PutEmptyFile(q.r.Context(), q.path.path, mtime)
-	if err != nil {
-		h.fail(q, err)
-		return
-	}
-	if fromClient {
-		q.w.Header().Set("X-OC-Mtime", "accepted")
-	}
-	if created {
-		q.w.WriteHeader(http.StatusCreated)
-	} else {
-		q.w.WriteHeader(http.StatusNoContent)
-	}
 }
 
 // ocMtime returns the modification time a client sent in X-OC-Mtime (Unix

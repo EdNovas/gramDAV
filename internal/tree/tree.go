@@ -7,14 +7,20 @@
 // one row however much it contains, so the number of statements per operation
 // does not depend on the size of the tree.
 //
-// Moves and deletes run in a transaction holding the db.LockTree advisory
-// lock. That keeps two concurrent moves from creating a cycle, and keeps a
-// delete from removing something that a concurrent move took out of the
-// deleted directory. Creating entries does not take the lock.
+// Moves, deletes and writing files run in a transaction holding the
+// db.LockTree advisory lock. That keeps two concurrent moves from creating a
+// cycle, keeps a delete from removing something that a concurrent move took
+// out of the deleted directory, and makes sure that content a file loses is
+// always retired (see content.go). Creating directories does not take the
+// lock.
+//
+// A file's content is described by its [Layout]: which slices (storage
+// channel messages) hold which bytes. See content.go.
 package tree
 
 import (
 	"context"
+	"crypto/sha1"
 	"errors"
 	"fmt"
 	"time"
@@ -40,6 +46,11 @@ type Node struct {
 	IsDir   bool
 	Size    int64 // bytes; 0 for directories
 	ModTime time.Time
+	// SHA1 is a file's SHA-1 (20 bytes); nil for directories.
+	SHA1 []byte
+	// contentID is the file's content (see Layout); 0 for directories and
+	// empty files.
+	contentID int64
 }
 
 // Errors returned by Store methods. Wrap-check them with errors.Is.
@@ -106,26 +117,40 @@ func (l lineage) contains(n Node) bool {
 	return false
 }
 
-const nodeColumns = "id, name, is_dir, size, mtime"
+// nodeColumns are the columns scanNode reads, from nodes n joined with
+// withContent.
+const (
+	nodeColumns = "n.id, n.name, n.is_dir, n.size, n.mtime, n.content_id, c.sha1"
+	withContent = "LEFT JOIN contents c ON c.id = n.content_id"
+)
+
+// emptySHA1 is the SHA-1 of no bytes: the checksum of every empty file.
+var emptySHA1 = sha1.New().Sum(nil)
 
 func scanNode(row pgx.CollectableRow) (Node, error) {
 	var n Node
-	err := row.Scan(&n.id, &n.Name, &n.IsDir, &n.Size, &n.ModTime)
+	var contentID *int64
+	err := row.Scan(&n.id, &n.Name, &n.IsDir, &n.Size, &n.ModTime, &contentID, &n.SHA1)
+	if contentID != nil {
+		n.contentID = *contentID
+	} else if !n.IsDir {
+		n.SHA1 = emptySHA1
+	}
 	return n, err
 }
 
 // resolveSQL walks from the root down the components in $1, one index lookup
 // per level, and returns every node it reaches.
 const resolveSQL = `
-WITH RECURSIVE walk (id, name, is_dir, size, mtime, depth) AS (
-    SELECT ` + nodeColumns + `, 0 FROM nodes WHERE parent_id IS NULL
+WITH RECURSIVE walk (id, name, is_dir, size, mtime, content_id, depth) AS (
+    SELECT id, name, is_dir, size, mtime, content_id, 0 FROM nodes WHERE parent_id IS NULL
   UNION ALL
-    SELECT n.id, n.name, n.is_dir, n.size, n.mtime, w.depth + 1
+    SELECT n.id, n.name, n.is_dir, n.size, n.mtime, n.content_id, w.depth + 1
     FROM walk w
     JOIN nodes n ON n.parent_id = w.id AND n.name = ($1::text[])[w.depth + 1]
     WHERE w.depth < cardinality($1::text[])
 )
-SELECT ` + nodeColumns + ` FROM walk ORDER BY depth`
+SELECT ` + nodeColumns + ` FROM walk n ` + withContent + ` ORDER BY n.depth`
 
 func resolve(ctx context.Context, q querier, p Path) (lineage, error) {
 	components := []string(p)
@@ -162,7 +187,7 @@ func (s *Store) List(ctx context.Context, p Path) (Node, []Node, error) {
 	if err != nil || !n.IsDir {
 		return n, nil, err
 	}
-	rows, err := s.pool.Query(ctx, "SELECT "+nodeColumns+" FROM nodes WHERE parent_id = $1 ORDER BY name", n.id)
+	rows, err := s.pool.Query(ctx, "SELECT "+nodeColumns+" FROM nodes n "+withContent+" WHERE n.parent_id = $1 ORDER BY n.name", n.id)
 	if err != nil {
 		return Node{}, nil, fmt.Errorf("list directory: %w", err)
 	}
@@ -199,33 +224,10 @@ func (s *Store) Mkdir(ctx context.Context, p Path, mtime time.Time) error {
 }
 
 // PutEmptyFile creates the empty file p, or empties the existing file p, and
-// sets its modification time. created reports whether p is new.
+// sets its modification time. created reports whether p is new. Content p
+// had is retired.
 func (s *Store) PutEmptyFile(ctx context.Context, p Path, mtime time.Time) (created bool, err error) {
-	if len(p) == 0 {
-		return false, ErrIsDir
-	}
-	l, err := resolve(ctx, s.pool, p)
-	if err != nil {
-		return false, err
-	}
-	parent, ok := l.parentDir()
-	if !ok {
-		return false, ErrNoParent
-	}
-	if l.found() && l.target().IsDir {
-		return false, ErrIsDir
-	}
-	// The WHERE clause leaves a directory that appeared meanwhile untouched,
-	// which then returns no row.
-	err = s.pool.QueryRow(ctx, `
-		INSERT INTO nodes (parent_id, name, is_dir, size, mtime) VALUES ($1, $2, false, 0, $3)
-		ON CONFLICT (parent_id, name) DO UPDATE SET size = 0, mtime = EXCLUDED.mtime
-			WHERE NOT nodes.is_dir
-		RETURNING xmax = 0`, parent.id, p.name(), mtime).Scan(&created)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, ErrIsDir
-	}
-	return created, insertError(err)
+	return s.PutFile(ctx, p, mtime, Layout{})
 }
 
 // SetModTime sets the modification time of p.
@@ -337,15 +339,17 @@ func (s *Store) restructure(ctx context.Context, f func(pgx.Tx) error) error {
 	})
 }
 
-// deleteSubtree deletes n and everything under it in one statement.
+// deleteSubtree deletes n and everything under it in one statement, and
+// retires the content of the files it deletes.
 func deleteSubtree(ctx context.Context, q querier, n Node) error {
 	_, err := q.Exec(ctx, `
 		WITH RECURSIVE subtree (id) AS (
 		    SELECT $1::bigint
 		  UNION ALL
 		    SELECT c.id FROM nodes c JOIN subtree s ON c.parent_id = s.id
-		)
-		DELETE FROM nodes WHERE id IN (SELECT id FROM subtree)`, n.id)
+		),
+		gone AS (DELETE FROM nodes WHERE id IN (SELECT id FROM subtree) RETURNING content_id)
+		`+retireSQL, n.id)
 	if err != nil {
 		return fmt.Errorf("delete: %w", err)
 	}

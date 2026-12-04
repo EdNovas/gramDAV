@@ -2,6 +2,7 @@ package webdav
 
 import (
 	"bytes"
+	"crypto/sha1"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -31,17 +32,7 @@ var (
 var allProps = []xml.Name{propResourceType, propLastModified, propContentLength}
 
 // emptySHA1 is the SHA-1 of no bytes: the checksum of every empty file.
-const emptySHA1 = "da39a3ee5e6b4b0d3255bfef95601890afd80709"
-
-// sha1Of returns a file's SHA-1 in hex, if known. rclone's nextcloud mode
-// needs one for every file it writes.
-func sha1Of(n tree.Node) (string, bool) {
-	// Ticket 01 stores no content, so only empty files have a known checksum.
-	if n.IsDir || n.Size != 0 {
-		return "", false
-	}
-	return emptySHA1, true
-}
+var emptySHA1 = sha1.New().Sum(nil)
 
 // propfindBody is a PROPFIND request body.
 type propfindBody struct {

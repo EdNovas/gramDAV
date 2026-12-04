@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"gramdav/internal/config"
+	"gramdav/internal/content"
 	"gramdav/internal/credential"
 	"gramdav/internal/db"
 	"gramdav/internal/masterkey"
@@ -43,6 +44,10 @@ type Options struct {
 	// and picks up Workers logged in or disabled meanwhile; default
 	// DefaultWorkerRefresh.
 	WorkerRefresh time.Duration
+	// ClientWait is how long a WebDAV request waits for Telegram before
+	// gramDAV answers 503; default content.DefaultWait (4 minutes, below
+	// rclone's 5-minute wait for response headers).
+	ClientWait time.Duration
 }
 
 // DefaultWorkerRefresh is the default of Options.WorkerRefresh.
@@ -92,6 +97,7 @@ type Server struct {
 	log     *slog.Logger
 	handler http.Handler
 	workers *worker.Manager
+	content *content.Store
 	stop    context.CancelFunc
 	done    chan struct{}
 }
@@ -136,10 +142,21 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		workers.Run(runCtx, refresh)
 	}()
 
+	files := tree.NewStore(pool)
+	contents := content.New(content.Options{
+		Tree:        files,
+		Pool:        pool,
+		Workers:     workers.Workers,
+		MaxMessages: cfg.Channels.MaxMessages,
+		Wait:        opts.ClientWait,
+		Log:         log,
+	})
 	dav := &webdav.Handler{
-		Tree:        tree.NewStore(pool),
+		Tree:        files,
+		Content:     contents,
 		Credentials: credential.NewStore(pool),
 		Quota:       int64(cfg.WebDAV.Quota),
+		MaxPutSize:  int64(cfg.WebDAV.MaxPutSize),
 		Log:         log,
 	}
 	mux := http.NewServeMux()
@@ -167,7 +184,7 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 			}
 		}
 	})
-	return &Server{pool: pool, log: log, handler: mux, workers: workers, stop: stop, done: done}, nil
+	return &Server{pool: pool, log: log, handler: mux, workers: workers, content: contents, stop: stop, done: done}, nil
 }
 
 // Handler returns the HTTP handler for the WebDAV and health endpoints.
@@ -204,6 +221,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 func (s *Server) Close() {
 	s.stop()
 	<-s.done
+	s.content.Close()
 	s.workers.Close()
 	s.pool.Close()
 }

@@ -22,12 +22,21 @@ listen = "127.0.0.1:8080"
 [webdav]
 # Total capacity reported to WebDAV clients (rclone about, df on a mount).
 quota = "10 TiB"
+# Largest file a plain PUT may store; bigger ones are refused with 413.
+# Larger files arrive in chunks (Nextcloud chunked upload), so keep this at
+# least rclone's nextcloud_chunk_size (64M recommended).
+max_put_size = "64 MiB"
 
 [telegram]
 # API credentials from https://my.telegram.org, shared by every Worker. Needed
 # to log Workers in (`gramdav worker login NAME`) and to serve with Workers.
 api_id = 12345
 api_hash = "0123456789abcdef0123456789abcdef"
+
+[channels]
+# A storage channel takes no new files once it holds this many slice
+# messages. 500000 follows teldrive's default; Telegram publishes no limit.
+max_messages = 500000
 
 [worker]
 # Settings for every Worker, unless [workers.NAME] overrides them.

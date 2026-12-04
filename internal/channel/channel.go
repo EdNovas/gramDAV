@@ -5,8 +5,12 @@
 // member and admin of every channel ([Sync]). Each Worker keeps its own
 // access hash for each channel, because access hashes are per account; use
 // [Channel.For] to get the channel as a given Worker sees it. A channel whose
-// creator is disabled takes no new files ([Channel.Writable]) but stays
-// readable by the other Workers.
+// creator is disabled, or that holds the configured maximum of messages,
+// takes no new files ([Channel.Writable]) but stays readable by the other
+// Workers.
+//
+// New files go to the writable channel with the fewest bytes ([Place],
+// ADR-0005).
 package channel
 
 import (
@@ -34,12 +38,23 @@ type Channel struct {
 	Title      string
 	CreatorID  int64
 	Creator    string
-	// Writable is false while the creator is disabled.
-	Writable bool
+	// CreatorActive is false once the creator is disabled.
+	CreatorActive bool
+	// Messages is the number of slice messages gramDAV keeps in the
+	// channel, and UsedBytes the bytes they hold. Retired content still
+	// counts until it is cleaned up.
+	Messages  int64
+	UsedBytes int64
 	// Members are the member Workers' names, ordered.
 	Members []string
 	// accessHashes maps member Worker IDs to their own access hash.
 	accessHashes map[int64]int64
+}
+
+// Writable reports whether the channel takes new files: its creator is
+// active and it holds fewer than maxMessages messages.
+func (c Channel) Writable(maxMessages int64) bool {
+	return c.CreatorActive && c.Messages < maxMessages
 }
 
 // For returns the channel as the Worker with ID workerID sees it, or false
@@ -53,14 +68,20 @@ func (c Channel) For(workerID int64) (telegram.Channel, bool) {
 func List(ctx context.Context, pool *pgxpool.Pool) ([]Channel, error) {
 	rows, err := pool.Query(ctx, `
 		SELECT c.id, c.telegram_id, c.title, c.creator_id, w.name, w.disabled_reason IS NULL,
+		       coalesce(u.messages, 0), coalesce(u.bytes, 0),
 		       coalesce(array_agg(m.worker_id ORDER BY mw.name) FILTER (WHERE m.worker_id IS NOT NULL), '{}'),
 		       coalesce(array_agg(m.access_hash ORDER BY mw.name) FILTER (WHERE m.worker_id IS NOT NULL), '{}'),
 		       coalesce(array_agg(mw.name ORDER BY mw.name) FILTER (WHERE m.worker_id IS NOT NULL), '{}')
 		FROM storage_channels c
 		JOIN workers w ON w.id = c.creator_id
+		LEFT JOIN (
+		    SELECT l.channel_id, count(*) AS messages, sum(s.size)::bigint AS bytes
+		    FROM slice_locations l JOIN slices s ON s.content_id = l.content_id AND s.seq = l.seq
+		    GROUP BY l.channel_id
+		) u ON u.channel_id = c.id
 		LEFT JOIN channel_members m ON m.channel_id = c.id
 		LEFT JOIN workers mw ON mw.id = m.worker_id
-		GROUP BY c.id, w.name, w.disabled_reason
+		GROUP BY c.id, w.name, w.disabled_reason, u.messages, u.bytes
 		ORDER BY c.id`)
 	if err != nil {
 		return nil, fmt.Errorf("list storage channels: %w", err)
@@ -68,7 +89,8 @@ func List(ctx context.Context, pool *pgxpool.Pool) ([]Channel, error) {
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Channel, error) {
 		var c Channel
 		var ids, hashes []int64
-		if err := row.Scan(&c.ID, &c.TelegramID, &c.Title, &c.CreatorID, &c.Creator, &c.Writable, &ids, &hashes, &c.Members); err != nil {
+		if err := row.Scan(&c.ID, &c.TelegramID, &c.Title, &c.CreatorID, &c.Creator, &c.CreatorActive,
+			&c.Messages, &c.UsedBytes, &ids, &hashes, &c.Members); err != nil {
 			return Channel{}, err
 		}
 		c.accessHashes = map[int64]int64{}
@@ -117,7 +139,7 @@ func create(ctx context.Context, pool *pgxpool.Pool, w *worker.Worker) (Channel,
 	if err != nil {
 		return Channel{}, err
 	}
-	c := Channel{TelegramID: tc.ID, Title: title, CreatorID: w.ID, Creator: w.Name, Writable: true,
+	c := Channel{TelegramID: tc.ID, Title: title, CreatorID: w.ID, Creator: w.Name, CreatorActive: true,
 		Members: []string{w.Name}, accessHashes: map[int64]int64{w.ID: tc.AccessHash}}
 	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, "INSERT INTO storage_channels (telegram_id, title, creator_id) VALUES ($1, $2, $3) RETURNING id",
@@ -206,4 +228,28 @@ func join(ctx context.Context, pool *pgxpool.Pool, c *Channel, w *worker.Worker,
 	}
 	c.accessHashes[w.ID] = joined.AccessHash
 	return nil
+}
+
+// ErrNoneWritable means no storage channel takes new files.
+var ErrNoneWritable = errors.New("no storage channel takes new files (each is full or its creator is disabled); " +
+	"log in another Worker and run `gramdav channel create`")
+
+// Place chooses the storage channel for a new file (ADR-0005): of the
+// writable channels for which usable returns true, the one holding the
+// fewest bytes, the oldest on a tie.
+func Place(ctx context.Context, pool *pgxpool.Pool, maxMessages int64, usable func(Channel) bool) (Channel, error) {
+	channels, err := List(ctx, pool)
+	if err != nil {
+		return Channel{}, err
+	}
+	var best *Channel
+	for i, c := range channels {
+		if c.Writable(maxMessages) && usable(c) && (best == nil || c.UsedBytes < best.UsedBytes) {
+			best = &channels[i]
+		}
+	}
+	if best == nil {
+		return Channel{}, ErrNoneWritable
+	}
+	return *best, nil
 }

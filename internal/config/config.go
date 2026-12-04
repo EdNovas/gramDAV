@@ -27,6 +27,7 @@ type Config struct {
 	HTTP          HTTP     `toml:"http"`
 	WebDAV        WebDAV   `toml:"webdav"`
 	Telegram      Telegram `toml:"telegram"`
+	Channels      Channels `toml:"channels"`
 	// Worker holds the settings every Worker uses unless Workers overrides
 	// them for it.
 	Worker Worker `toml:"worker"`
@@ -56,6 +57,13 @@ type WorkerOverride struct {
 	SliceSize Size `toml:"slice_size"`
 }
 
+// Channels is the [channels] section: storage channels.
+type Channels struct {
+	// MaxMessages is how many slice messages a storage channel takes
+	// before it takes no new files.
+	MaxMessages int64 `toml:"max_messages"`
+}
+
 // SliceSize is the configured slice size of the named Worker.
 func (c Config) SliceSize(worker string) Size {
 	if o := c.Workers[worker].SliceSize; o > 0 {
@@ -81,13 +89,20 @@ type HTTP struct {
 type WebDAV struct {
 	// Quota is the total capacity reported to WebDAV clients.
 	Quota Size `toml:"quota"`
+	// MaxPutSize is the largest file a plain (not chunked) PUT may store;
+	// bigger ones get 413. It must not be smaller than rclone's
+	// nextcloud_chunk_size, or rclone could not upload files between the
+	// two sizes.
+	MaxPutSize Size `toml:"max_put_size"`
 }
 
 // Default returns the values used for keys a config file leaves out.
 func Default() Config {
 	return Config{
-		HTTP:   HTTP{Listen: "127.0.0.1:8080"},
-		Worker: Worker{SliceSize: 1 << 30},
+		HTTP:     HTTP{Listen: "127.0.0.1:8080"},
+		WebDAV:   WebDAV{MaxPutSize: 64 << 20},
+		Channels: Channels{MaxMessages: 500_000},
+		Worker:   Worker{SliceSize: 1 << 30},
 	}
 }
 
@@ -139,6 +154,12 @@ func (c Config) validate() error {
 	}
 	if c.WebDAV.Quota <= 0 {
 		errs = append(errs, errors.New("webdav.quota is required and must be positive"))
+	}
+	if c.WebDAV.MaxPutSize <= 0 {
+		errs = append(errs, errors.New("webdav.max_put_size must be positive"))
+	}
+	if c.Channels.MaxMessages <= 0 {
+		errs = append(errs, errors.New("channels.max_messages must be positive"))
 	}
 	if c.Telegram.APIID < 0 {
 		errs = append(errs, errors.New("telegram.api_id must not be negative"))

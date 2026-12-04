@@ -133,9 +133,10 @@ func (c command) channel(ctx context.Context, args []string) error {
 			return err
 		}
 		tw := tabwriter.NewWriter(c.stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "TITLE\tTELEGRAM ID\tCREATOR\tWRITABLE\tMEMBERS")
+		fmt.Fprintln(tw, "TITLE\tTELEGRAM ID\tCREATOR\tWRITABLE\tMESSAGES\tUSED\tMEMBERS")
 		for _, ch := range channels {
-			fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\n", ch.Title, ch.TelegramID, ch.Creator, yesNo(ch.Writable), strings.Join(ch.Members, ","))
+			fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%d\t%s\t%s\n", ch.Title, ch.TelegramID, ch.Creator,
+				yesNo(ch.Writable(cfg.Channels.MaxMessages)), ch.Messages, config.Size(ch.UsedBytes), strings.Join(ch.Members, ","))
 		}
 		return tw.Flush()
 	default:

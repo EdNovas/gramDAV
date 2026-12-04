@@ -62,6 +62,7 @@ type Credential struct {
 type options struct {
 	configure     []func(*config.Config)
 	workerRefresh time.Duration
+	clientWait    time.Duration
 	workers       []string
 }
 
@@ -77,6 +78,12 @@ func WithConfig(f func(*config.Config)) Option {
 // Telegram, Workers logged in or disabled meanwhile) every d.
 func WithWorkerRefresh(d time.Duration) Option {
 	return func(o *options) { o.workerRefresh = d }
+}
+
+// WithClientWait shortens how long a request waits for Telegram before the
+// server answers 503 (4 minutes in production).
+func WithClientWait(d time.Duration) Option {
+	return func(o *options) { o.clientWait = d }
 }
 
 // WithWorkers logs in a Worker for each name before the server starts, each
@@ -103,7 +110,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 	cfg.MasterKeyFile = "master.key"
 	cfg.Database = config.Database{URL: testenv.Database(t)}
 	cfg.HTTP = config.HTTP{Listen: "127.0.0.1:0"}
-	cfg.WebDAV = config.WebDAV{Quota: DefaultQuota}
+	cfg.WebDAV.Quota = DefaultQuota
 	for _, f := range o.configure {
 		f(&cfg)
 	}
@@ -139,6 +146,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 		QueryTracer:   &s.statements,
 		Telegram:      s.Telegram,
 		WorkerRefresh: o.workerRefresh,
+		ClientWait:    o.clientWait,
 	})
 	if err != nil {
 		cancel()
