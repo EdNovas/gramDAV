@@ -13,6 +13,7 @@ import (
 	"gramdav/internal/channel"
 	"gramdav/internal/telegram"
 	"gramdav/internal/tree"
+	"gramdav/internal/worker"
 )
 
 // PutOptions describe a plain PUT's body.
@@ -191,27 +192,41 @@ func (s *Store) upload(ctx context.Context, ch channel.Channel, r io.Reader, siz
 		if err != nil {
 			return l, err
 		}
-		tc, _ := ch.For(w.ID)
-		lim := w.Limits()
+		sliceSize := w.Limits().SliceSize
 		known := int64(-1)
 		if size >= 0 {
-			known = min(size-l.Size, lim.SliceSize)
+			known = min(size-l.Size, sliceSize)
 		}
-		cr := &countingReader{r: io.LimitReader(br, lim.SliceSize)}
-		msg, err := telegram.Upload(ctx, w.Client(), tc, cr, telegram.UploadOptions{
-			Size:     known,
-			MaxParts: int(lim.UploadLimit / telegram.PartSize),
-		})
+		sl, err := s.uploadSlice(ctx, w, ch, l.Size, io.LimitReader(br, sliceSize), known)
+		if sl.Locations != nil {
+			l.Slices = append(l.Slices, sl)
+			l.Size += sl.Size
+		}
 		if err != nil {
 			return l, fmt.Errorf("Worker %s: upload slice %d: %w", w.Name, len(l.Slices), err)
 		}
-		l.Slices = append(l.Slices, tree.Slice{Offset: l.Size, Size: cr.n,
-			Locations: []tree.Location{{ChannelID: ch.ID, MessageID: msg.ID}}})
-		l.Size += cr.n
-		if msg.Document == nil || msg.Document.Size != cr.n {
-			return l, fmt.Errorf("Worker %s: slice %d: Telegram stored a document of another size than the %d bytes sent", w.Name, len(l.Slices)-1, cr.n)
-		}
 	}
+}
+
+// uploadSlice uploads r as the slice of the file at offset to ch, with w,
+// as one document message. size is r's length if known, else -1. If
+// Telegram posted a message, the returned slice has its location, even with
+// an error.
+func (s *Store) uploadSlice(ctx context.Context, w *worker.Worker, ch channel.Channel, offset int64, r io.Reader, size int64) (tree.Slice, error) {
+	tc, _ := ch.For(w.ID)
+	cr := &countingReader{r: r}
+	msg, err := telegram.Upload(ctx, w.Client(), tc, cr, telegram.UploadOptions{
+		Size:     size,
+		MaxParts: int(w.Limits().UploadLimit / telegram.PartSize),
+	})
+	if err != nil {
+		return tree.Slice{}, err
+	}
+	sl := tree.Slice{Offset: offset, Size: cr.n, Locations: []tree.Location{{ChannelID: ch.ID, MessageID: msg.ID}}}
+	if msg.Document == nil || msg.Document.Size != cr.n {
+		return sl, fmt.Errorf("Telegram stored a document of another size than the %d bytes sent", cr.n)
+	}
+	return sl, nil
 }
 
 type countingReader struct {

@@ -51,6 +51,26 @@ func TestSliceSizeDefaultsToOneGiBAndCanBeSetPerWorker(t *testing.T) {
 	}
 }
 
+func TestPlainPutLimitAndChannelMessageCapDefaultAndCanBeSet(t *testing.T) {
+	cfg, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WebDAV.MaxPutSize != 64<<20 || cfg.Channels.MaxMessages != 500000 {
+		t.Errorf("max_put_size %v, max_messages %d; want 64 MiB and 500000 by default", cfg.WebDAV.MaxPutSize, cfg.Channels.MaxMessages)
+	}
+	cfg, err = load(t, base+"[webdav]\nquota = \"1 TiB\"\nmax_put_size = \"128 MiB\"\n[channels]\nmax_messages = 1000\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WebDAV.MaxPutSize != 128<<20 || cfg.Channels.MaxMessages != 1000 {
+		t.Errorf("max_put_size %v, max_messages %d; want 128 MiB and 1000", cfg.WebDAV.MaxPutSize, cfg.Channels.MaxMessages)
+	}
+	if _, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n[channels]\nmax_messages = 0\n"); err == nil {
+		t.Error("max_messages = 0 was accepted")
+	}
+}
+
 func load(t *testing.T, text string) (config.Config, error) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "gramdav.toml")
