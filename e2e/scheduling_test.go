@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -276,5 +277,80 @@ func TestOnceEveryWorkerReachedItsDailyCapNewChunkedUploadsGet503WhilePlainPutsG
 	s.Clock.Advance(20 * time.Minute) // past midnight there, still 16:10 UTC
 	if got := mkcol("next-day"); got != http.StatusCreated {
 		t.Errorf("MKCOL after midnight in %s: status %d, want 201", zone, got)
+	}
+}
+
+func isUpload(c fake.Call) bool {
+	return c.Method == fake.MethodSaveFilePart || c.Method == fake.MethodSendDocument
+}
+
+func TestWhileEveryWorkerIsFloodWaitedRcloneRetriesUntilItsUploadsSucceed(t *testing.T) {
+	// Each Worker is told to wait at its first upload call, longer than an
+	// upload waits in place but shorter than rclone keeps retrying.
+	const wait = 1500 * time.Millisecond
+	var retry atomic.Int64 // 503 and 423 answers
+	s, _, rc := startWithStorage(t, withSliceSize(testSliceSize),
+		gramdavtest.WithClientWait(300*time.Millisecond), gramdavtest.WithMaxInPlaceWait(100*time.Millisecond),
+		gramdavtest.WithMiddleware(countStatuses(func(r *http.Request) bool { return r.Method == "PUT" || r.Method == "MOVE" },
+			func(status int) {
+				if status == http.StatusServiceUnavailable || status == http.StatusLocked {
+					retry.Add(1)
+				}
+			})))
+	var (
+		mu      sync.Mutex
+		flooded = map[string]time.Time{}
+	)
+	logCalls(s, func(c fake.Call) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if !isUpload(c) || !flooded[c.Phone].IsZero() {
+			return nil
+		}
+		flooded[c.Phone] = time.Now()
+		return &telegram.FloodWaitError{Duration: wait}
+	})
+	local := writeLocal(t, map[string][]byte{"big.bin": randomBytes(1, chunkedSize), "small.bin": randomBytes(2, 100<<10)})
+
+	rc.MustRun(t, "copy", local, "alice:media", "--low-level-retries", "20")
+
+	rc.MustRun(t, "check", "--download", local, "alice:media")
+	if got, want := messageCount(s), slicesOf(chunkedSize)+1; got != want {
+		t.Errorf("storage channels hold %d messages, want one per slice: %d", got, want)
+	}
+	if len(flooded) != 2 {
+		t.Fatalf("%d Workers were flood-waited, want both", len(flooded))
+	}
+	if retry.Load() == 0 {
+		t.Error("no PUT or MOVE was answered 503 or 423 while every Worker waited, want rclone to retry")
+	}
+}
+
+func TestAnUploadDuringWhichAWorkerIsLostSucceedsWithTheOtherWorker(t *testing.T) {
+	s, _, rc := startWithStorage(t, withSliceSize(testSliceSize))
+	var (
+		calls atomic.Int64
+		lost  atomic.Value // phone
+	)
+	// Telegram revokes the session of the Worker making the 20th upload
+	// call, in the middle of a slice.
+	logCalls(s, func(c fake.Call) error {
+		if isUpload(c) && calls.Add(1) == 20 {
+			lost.Store(c.Phone)
+			s.Telegram.RevokeSessions(c.Phone)
+		}
+		return nil
+	})
+	local := writeLocal(t, map[string][]byte{"big.bin": randomBytes(1, chunkedSize)})
+
+	rc.MustRun(t, "copy", local, "alice:media")
+
+	rc.MustRun(t, "check", "--download", local, "alice:media")
+	if got, want := messageCount(s), slicesOf(chunkedSize); got != want {
+		t.Errorf("storage channels hold %d messages, want one per slice: %d", got, want)
+	}
+	name := otherWorker(s, s.Phone(otherWorker(s, lost.Load().(string)))) // the lost one
+	if row := listRow(t, s, "worker", name); !strings.HasPrefix(row["STATUS"], "disabled") {
+		t.Errorf("Worker %s, whose session was revoked, has status %q, want disabled", name, row["STATUS"])
 	}
 }
