@@ -146,8 +146,8 @@ type Worker struct {
 // WorkerOverride is a [workers.NAME] section. Zero values mean "as in
 // [worker]".
 type WorkerOverride struct {
-	SliceSize         Size `toml:"slice_size"`
-	ConcurrentUploads int  `toml:"concurrent_uploads"`
+	SliceSize           Size `toml:"slice_size"`
+	ConcurrentUploads   int  `toml:"concurrent_uploads"`
 	DailyCap            Size `toml:"daily_cap"`
 	ReadStreams         int  `toml:"read_streams"`
 	DownloadConnections int  `toml:"download_connections"`

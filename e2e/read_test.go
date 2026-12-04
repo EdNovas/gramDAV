@@ -363,7 +363,7 @@ func TestWithMultiWorkerReadsASlowBlockRequestIsSentAgainWithTheOtherWorker(t *t
 		if c.Method != fake.MethodGetFile || c.Phone != slowPhone {
 			return nil
 		}
-		return latency(20*time.Second)(ctx)
+		return latency(20 * time.Second)(ctx)
 	})
 
 	start := time.Now()
