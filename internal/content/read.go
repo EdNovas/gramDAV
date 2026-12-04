@@ -14,6 +14,7 @@ import (
 	"gramdav/internal/channel"
 	"gramdav/internal/encryption"
 	"gramdav/internal/integrity"
+	"gramdav/internal/schedule"
 	"gramdav/internal/telegram"
 	"gramdav/internal/tree"
 	"gramdav/internal/worker"
@@ -91,7 +92,7 @@ func (f *File) Size() int64 { return f.layout.Size }
 //
 // TODO(07): switch Workers on flood waits.
 func (f *File) Reader(ctx context.Context, off, length int64) *Reader {
-	r := &Reader{f: f, pos: off, end: min(off+length, f.layout.Size), docs: map[docKey]*docEntry{}, workers: map[int64]*worker.Worker{}}
+	r := &Reader{f: f, pos: off, end: min(off+length, f.layout.Size), docs: map[docKey]*docEntry{}}
 	r.ctx, r.stop = context.WithCancel(ctx)
 	if r.pos < r.end {
 		r.next, r.last, r.more = f.blockAt(r.pos), f.lastBlock(r.end), true
@@ -117,9 +118,11 @@ type Reader struct {
 	// fetched counts the blocks fetched so far.
 	fetched int
 
+	// stream holds the Workers that fetch the blocks, once the first is
+	// needed.
+	stream *schedule.ReadStream
+
 	mu sync.Mutex
-	// workers holds the Worker reading each channel, chosen on first use.
-	workers map[int64]*worker.Worker
 	// docs caches the documents of the messages read so far, as each
 	// Worker sees them.
 	docs map[docKey]*docEntry
@@ -303,6 +306,11 @@ func (r *Reader) stored(k blockKey) ([]byte, error) {
 		}
 		r.window, r.next, r.more = nil, k, true
 	}
+	if r.stream == nil {
+		if err := r.open(k); err != nil {
+			return nil, err
+		}
+	}
 	for r.more && len(r.window) < r.f.s.o.ReadAhead {
 		r.window = append(r.window, r.start(r.next))
 		if r.next == r.last {
@@ -348,7 +356,7 @@ func (r *Reader) fetch(ctx context.Context, n int, k blockKey) ([]byte, error) {
 	results := make(chan result)
 	var inFlight []*worker.Worker
 	send := func() error {
-		w, err := r.worker(k)
+		w, err := r.worker(ctx)
 		if err != nil {
 			return err
 		}
@@ -445,29 +453,33 @@ func (r *Reader) getFileAt(ctx context.Context, w *worker.Worker, loc tree.Locat
 	}
 }
 
-// worker returns the Worker to fetch block k with: the one reading the
-// block's channel, chosen by the scheduler on first use and again once it
-// is flood-waited (a flood-waited Worker gets no reads).
-func (r *Reader) worker(k blockKey) (*worker.Worker, error) {
+// open starts the read stream: the scheduler picks the Worker that fetches
+// its blocks, from the channel of the slice at k. The stream ends with the
+// Reader.
+func (r *Reader) open(k blockKey) error {
 	id := r.f.layout.Slices[k.slice].Locations[0].ChannelID
 	c, ok := r.f.channels[id]
 	if !ok {
-		return nil, fmt.Errorf("storage channel %d is unknown", id)
+		return fmt.Errorf("storage channel %d is unknown", id)
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if w := r.workers[id]; w != nil && time.Now().Before(r.f.s.o.Schedule.FloodedUntil(w)) {
-		delete(r.workers, id)
+	rs, err := r.f.s.o.Schedule.ReadStream(r.ctx, c, r.f.s.o.Wait)
+	if err != nil {
+		return err
 	}
-	w := r.workers[id]
-	if w == nil {
-		var err error
-		if w, _, err = r.f.s.o.Schedule.Read(c); err != nil {
-			return nil, err
-		}
-		r.workers[id] = w
+	r.stream = rs
+	context.AfterFunc(r.ctx, rs.Close)
+	return nil
+}
+
+// worker returns the Worker to fetch a block with: the stream's, which the
+// scheduler replaces once it is flood-waited (a flood-waited Worker gets no
+// reads).
+func (r *Reader) worker(ctx context.Context) (*worker.Worker, error) {
+	ws, err := r.stream.Workers(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return w, nil
+	return ws[0], nil
 }
 
 // floodWaited tells the scheduler when err is a flood wait of w's.

@@ -199,6 +199,44 @@ func TestAReadInTransferWhenEveryWorkerMustWaitLongerThanFourMinutesBreaksTheCon
 	}
 }
 
+// floodEachWorkerOnceAfter answers the first block request of each account
+// after the first n block requests with a flood wait of d.
+func floodEachWorkerOnceAfter(s *gramdavtest.Server, n int64, d time.Duration) {
+	var blocks atomic.Int64
+	var flooded sync.Map
+	s.Telegram.Intercept(func(_ context.Context, c fake.Call) error {
+		if c.Method != fake.MethodGetFile || blocks.Add(1) <= n {
+			return nil
+		}
+		if _, again := flooded.LoadOrStore(c.Phone, true); again {
+			return nil
+		}
+		return &telegram.FloodWaitError{Duration: d}
+	})
+}
+
+func TestAReadWhileEveryWorkerMustWaitBrieflyWaitsInPlaceAndGoesOn(t *testing.T) {
+	// Spec: flood waits of up to 4 minutes are waited out in place; this
+	// test runs at 1/120 of that (a 1-second wait, waited out up to 2).
+	const wait = time.Second
+	s, alice, _ := startWithStorage(t, gramdavtest.WithMaxInPlaceWait(2*wait))
+	data := randomBytes(6, 20<<20)
+	path := davPath("alice", "film.mkv")
+	expectStatus(t, s.Do(t, "PUT", path, &alice, nil, string(data)), http.StatusCreated, "PUT")
+	floodEachWorkerOnceAfter(s, 12, wait)
+
+	start := time.Now()
+	status, body, err := get(t, s, alice, path, nil)
+
+	if status != http.StatusOK || err != nil || !bytes.Equal(body, data) {
+		t.Fatalf("GET: status %d, %d bytes (equal to those written: %v), read error %v; want 200 and the file",
+			status, len(body), bytes.Equal(body, data), err)
+	}
+	if took := time.Since(start); took < wait {
+		t.Errorf("the read took %v, less than the flood wait of %v", took, wait)
+	}
+}
+
 func TestRcloneReadsAFileToTheEndAfterEveryWorkerWasFloodWaitedTooLongMidway(t *testing.T) {
 	// Spec: flood waits longer than 4 minutes break off a read; this test
 	// runs at 1/240 of that (the read breaks off at waits over 1 second).
@@ -208,19 +246,7 @@ func TestRcloneReadsAFileToTheEndAfterEveryWorkerWasFloodWaitedTooLongMidway(t *
 	data := randomBytes(5, 20<<20)
 	local := writeLocal(t, map[string][]byte{"film.mkv": data})
 	rc.MustRun(t, "copy", local, "alice:media")
-	// After the 12th block request, each Worker is told once to wait 2
-	// seconds.
-	var blocks atomic.Int64
-	var flooded sync.Map
-	s.Telegram.Intercept(func(_ context.Context, c fake.Call) error {
-		if c.Method != fake.MethodGetFile || blocks.Add(1) <= 12 {
-			return nil
-		}
-		if _, again := flooded.LoadOrStore(c.Phone, true); again {
-			return nil
-		}
-		return &telegram.FloodWaitError{Duration: 2 * time.Second}
-	})
+	floodEachWorkerOnceAfter(s, 12, 2*time.Second)
 
 	back := t.TempDir()
 	rc.MustRun(t, "copy", "alice:media", back, "--low-level-retries", "10") // rclone's default

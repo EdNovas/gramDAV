@@ -23,7 +23,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -151,30 +150,6 @@ func (s *Scheduler) Available(ch channel.Channel) []*worker.Worker {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.DeleteFunc(m, func(w *worker.Worker) bool { return s.stateLocked(w).floodUntil.After(now) })
-}
-
-// Read returns a Worker to read from ch with, and ch as it sees it: one of
-// Available, at random. When every member is flood-waited it fails with an
-// error wrapping a *telegram.FloodWaitError that lasts until the first
-// one's wait ends; without a connected member, with ErrNoWorker.
-func (s *Scheduler) Read(ch channel.Channel) (*worker.Worker, telegram.Channel, error) {
-	if free := s.Available(ch); len(free) > 0 {
-		w := free[rand.IntN(len(free))]
-		tc, _ := ch.For(w.ID)
-		return w, tc, nil
-	}
-	m := members(s.o.Workers(), ch)
-	if len(m) == 0 {
-		return nil, telegram.Channel{}, ErrNoWorker
-	}
-	var first time.Time
-	for _, w := range m {
-		if until := s.FloodedUntil(w); first.IsZero() || until.Before(first) {
-			first = until
-		}
-	}
-	return nil, telegram.Channel{}, fmt.Errorf("every Worker that can read storage channel %q waits for Telegram: %w",
-		ch.Title, &telegram.FloodWaitError{Duration: max(time.Until(first), time.Second)})
 }
 
 // Member returns the first Worker by name that is a member of ch, is not
