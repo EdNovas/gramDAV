@@ -1,7 +1,9 @@
 package e2e
 
 import (
+	"fmt"
 	"io/fs"
+	"net/http"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -91,4 +93,69 @@ func TestRcloneUploadsALargeFileInChunksThroughASpoolOfAtMostTwoSlices(t *testin
 		t.Errorf("the spool held at most %d bytes during the upload, want some and at most two slices (%d bytes)", p, 2*testSliceSize)
 	}
 	expectEmptySpool(t, s)
+}
+
+// uploadPath is the path of name in the upload directory dir of user.
+func uploadPath(user, dir, name string) string {
+	return "/dav/uploads/" + user + "/" + dir + "/" + name
+}
+
+// chunk is the name rclone gives the chunk holding the bytes [first, last].
+func chunk(first, last int) string { return fmt.Sprintf("%015d-%015d", first, last) }
+
+// moveUpload sends the MOVE that commits the upload dir to the file p.
+func moveUpload(t *testing.T, s *gramdavtest.Server, cred gramdavtest.Credential, dir, p string, header map[string]string) gramdavtest.Response {
+	t.Helper()
+	h := map[string]string{"Destination": s.URL + davPath(cred.Name, p)}
+	for k, v := range header {
+		h[k] = v
+	}
+	return s.Do(t, "MOVE", uploadPath(cred.Name, dir, ".file"), &cred, h, "")
+}
+
+func TestARepeatedChunkKeepsTheBytesReceivedFirstAndAChunkAfterAGapGets400(t *testing.T) {
+	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize))
+	data := randomBytes(2, 3<<20)
+	put := func(first, last int, body []byte) gramdavtest.Response {
+		t.Helper()
+		return s.Do(t, "PUT", uploadPath("alice", "up", chunk(first, last)), &alice, nil, string(body))
+	}
+	expectStatus(t, s.Do(t, "MKCOL", uploadPath("alice", "up", ""), &alice, nil, ""), http.StatusCreated, "MKCOL")
+	expectStatus(t, put(0, 1<<20-1, data[:1<<20]), http.StatusCreated, "PUT of the first chunk")
+
+	expectStatus(t, put(1<<20+1, 2<<20-1, data[1<<20+1:2<<20]), http.StatusBadRequest, "PUT of a chunk after a gap")
+
+	// A chunk sent again, starting inside the bytes received, with other
+	// bytes there: what the spool holds stands (ADR-0006).
+	again := append(randomBytes(99, 1<<19), data[1<<20:2<<20]...)
+	expectStatus(t, put(1<<20-1<<19, 2<<20-1, again), http.StatusCreated, "PUT of an overlapping chunk")
+	expectStatus(t, put(2<<20, 3<<20-1, data[2<<20:]), http.StatusCreated, "PUT of the last chunk")
+	expectStatus(t, put(0, 1<<20-1, randomBytes(98, 1<<20)), http.StatusCreated, "PUT of the first chunk again")
+	expectStatus(t, moveUpload(t, s, alice, "up", "a.bin", nil), http.StatusCreated, "MOVE")
+
+	if got := s.Do(t, "GET", davPath("alice", "a.bin"), &alice, nil, ""); got.Body != string(data) {
+		t.Errorf("GET returns %d bytes that differ from the %d first received", len(got.Body), len(data))
+	}
+}
+
+func TestMoveOfAnUnknownUploadGets409AndARepeatedMoveSucceedsForAnHour(t *testing.T) {
+	s, alice, _ := startWithStorage(t)
+	data := randomBytes(3, 100<<10)
+
+	expectStatus(t, moveUpload(t, s, alice, "never-started", "a.bin", nil), http.StatusConflict, "MOVE of an unknown upload")
+
+	expectStatus(t, s.Do(t, "MKCOL", uploadPath("alice", "up", ""), &alice, nil, ""), http.StatusCreated, "MKCOL")
+	expectStatus(t, s.Do(t, "PUT", uploadPath("alice", "up", chunk(0, len(data)-1)), &alice, nil, string(data)),
+		http.StatusCreated, "PUT")
+	expectStatus(t, moveUpload(t, s, alice, "up", "a.bin", nil), http.StatusCreated, "MOVE")
+
+	if got := moveUpload(t, s, alice, "up", "a.bin", nil); got.Status/100 != 2 {
+		t.Errorf("repeated MOVE: status %d, want success", got.Status)
+	}
+	expectStatus(t, moveUpload(t, s, alice, "up", "elsewhere.bin", nil), http.StatusConflict, "MOVE of the committed upload elsewhere")
+	s.Clock.Advance(time.Hour + time.Minute)
+	expectStatus(t, moveUpload(t, s, alice, "up", "a.bin", nil), http.StatusConflict, "MOVE repeated after an hour")
+	if got := s.Do(t, "GET", davPath("alice", "a.bin"), &alice, nil, ""); got.Body != string(data) {
+		t.Errorf("GET returns %d bytes that differ from the %d uploaded", len(got.Body), len(data))
+	}
 }
