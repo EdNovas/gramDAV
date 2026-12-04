@@ -123,6 +123,91 @@ func TestRcloneWritesFilesOfManySizesInSlicesAndChecksThemWithSHA1(t *testing.T)
 	}
 }
 
+func TestRcloneKeepsModTimesOfFilesWithContentAndTouchesThem(t *testing.T) {
+	_, _, rc := startWithStorage(t)
+	local := writeLocal(t, map[string][]byte{"a.bin": randomBytes(5, 70<<10)})
+	written := time.Date(2023, 4, 5, 6, 7, 8, 0, time.UTC)
+	if err := os.Chtimes(filepath.Join(local, "a.bin"), written, written); err != nil {
+		t.Fatal(err)
+	}
+
+	rc.MustRun(t, "copy", local, "alice:dir")
+
+	if e := lsjson(t, rc, "alice:dir"); len(e) != 1 || !e[0].ModTime.Equal(written) || e[0].Size != 70<<10 {
+		t.Errorf("after copy: listing %+v, want a.bin of 70 KiB modified %v", e, written)
+	}
+
+	touched := time.Date(2025, 6, 7, 8, 9, 10, 0, time.UTC)
+	rc.MustRun(t, "touch", "-t", "2025-06-07T08:09:10", "alice:dir/a.bin")
+
+	if e := lsjson(t, rc, "alice:dir"); len(e) != 1 || !e[0].ModTime.Equal(touched) {
+		t.Errorf("after touch: listing %+v, want a.bin modified %v", e, touched)
+	}
+	rc.MustRun(t, "check", "--download", local, "alice:dir")
+}
+
+func TestRawRangeRequests(t *testing.T) {
+	s, alice, _ := startWithStorage(t)
+	data := randomBytes(6, 3<<20+5)
+	path := davPath("alice", "a.bin")
+	expectStatus(t, s.Do(t, "PUT", path, &alice, map[string]string{"X-OC-Mtime": "1700000000"}, string(data)), http.StatusCreated, "PUT")
+	lastModified := "Tue, 14 Nov 2023 22:13:20 GMT"
+	size := len(data)
+
+	for _, tc := range []struct {
+		name         string
+		header       map[string]string
+		status       int
+		body         []byte
+		contentRange string
+	}{
+		{"no range", nil, http.StatusOK, data, ""},
+		{"a range", map[string]string{"Range": "bytes=10-19"}, http.StatusPartialContent, data[10:20], fmt.Sprintf("bytes 10-19/%d", size)},
+		{"an open range", map[string]string{"Range": "bytes=3145720-"}, http.StatusPartialContent, data[3145720:], fmt.Sprintf("bytes 3145720-%d/%d", size-1, size)},
+		{"the last bytes", map[string]string{"Range": "bytes=-7"}, http.StatusPartialContent, data[size-7:], fmt.Sprintf("bytes %d-%d/%d", size-7, size-1, size)},
+		{"a range past the end", map[string]string{"Range": fmt.Sprintf("bytes=%d-", size)}, http.StatusRequestedRangeNotSatisfiable, nil, fmt.Sprintf("bytes */%d", size)},
+		{"several ranges", map[string]string{"Range": "bytes=0-1,5-6"}, http.StatusOK, data, ""},
+		{"a matching If-Range", map[string]string{"Range": "bytes=0-1", "If-Range": lastModified}, http.StatusPartialContent, data[:2], fmt.Sprintf("bytes 0-1/%d", size)},
+		{"a stale If-Range", map[string]string{"Range": "bytes=0-1", "If-Range": "Mon, 01 Jan 2001 00:00:00 GMT"}, http.StatusOK, data, ""},
+	} {
+		resp := s.Do(t, "GET", path, &alice, tc.header, "")
+		expectStatus(t, resp, tc.status, "GET with "+tc.name)
+		if tc.body != nil && resp.Body != string(tc.body) {
+			t.Errorf("GET with %s: got %d bytes that differ from the %d expected", tc.name, len(resp.Body), len(tc.body))
+		}
+		if got := resp.Header.Get("Content-Range"); got != tc.contentRange {
+			t.Errorf("GET with %s: Content-Range %q, want %q", tc.name, got, tc.contentRange)
+		}
+	}
+
+	head := s.Do(t, "HEAD", path, &alice, nil, "")
+	expectStatus(t, head, http.StatusOK, "HEAD")
+	if head.Header.Get("Content-Length") != fmt.Sprint(size) || head.Header.Get("Last-Modified") != lastModified {
+		t.Errorf("HEAD: Content-Length %q, Last-Modified %q; want %d and %s",
+			head.Header.Get("Content-Length"), head.Header.Get("Last-Modified"), size, lastModified)
+	}
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "empty"), &alice, nil, ""), http.StatusCreated, "PUT empty")
+	if got := s.Do(t, "GET", davPath("alice", "empty"), &alice, map[string]string{"Range": "bytes=0-"}, ""); got.Status != http.StatusOK || got.Body != "" {
+		t.Errorf("GET of an empty file with a range: status %d, %d bytes; want 200 and nothing", got.Status, len(got.Body))
+	}
+}
+
+func TestGetOfAFileWhoseSliceIsGoneFails(t *testing.T) {
+	s, alice, _ := startWithStorage(t)
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "a.bin"), &alice, nil, "some content"), http.StatusCreated, "PUT")
+	for _, ch := range s.Telegram.Channels() {
+		for _, m := range s.Telegram.Messages(ch.ID) {
+			s.Telegram.DeleteMessage(ch.ID, m.ID)
+		}
+	}
+
+	resp := s.Do(t, "GET", davPath("alice", "a.bin"), &alice, nil, "")
+
+	if resp.Status < 500 {
+		t.Errorf("GET of a file whose slice is gone: status %d, want a server error", resp.Status)
+	}
+}
+
 func TestOverwrittenAndDeletedContentKeepsItsSlicesInTheChannel(t *testing.T) {
 	s, _, rc := startWithStorage(t)
 	first := writeLocal(t, map[string][]byte{"a.bin": randomBytes(1, 300<<10)})
