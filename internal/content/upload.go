@@ -11,7 +11,6 @@ import (
 	"os"
 	"slices"
 	"sync"
-	"syscall"
 	"time"
 
 	"gramdav/internal/channel"
@@ -106,6 +105,10 @@ type upload struct {
 	// writing holds a token while a request appends to the upload or
 	// finishes it, so that one does at a time.
 	writing chan struct{}
+	// tail holds the bytes received of the encryption segment that is not
+	// complete yet, of encrypted content; sealed is where segments are
+	// encrypted (spool.go). Only the holder of the writing token uses them.
+	tail, sealed []byte
 
 	mu sync.Mutex
 	// changed is closed and replaced whenever a field below changes.
@@ -412,43 +415,25 @@ func (u *upload) handOver() {
 
 // append adds data, the file's next bytes, to the spool. While both spooled
 // slices are full it waits, at most Options.Wait at a time (ErrSpoolFull);
-// while the disk is full, too.
+// while the disk is full, too. Call it with the writing token.
 func (u *upload) append(ctx context.Context, data []byte) error {
-	var noSpaceSince time.Time
 	for len(data) > 0 {
 		rv, err := u.room(ctx)
 		if err != nil {
 			return err
 		}
 		piece := data[:min(int64(len(data)), u.capacity-rv.size)]
-		n, werr := rv.f.WriteAt(piece, rv.size)
+		n, err := u.spool(ctx, rv, piece)
 		u.mu.Lock()
 		rv.size += int64(n)
 		u.received += int64(n)
 		u.sum.Write(piece[:n])
 		u.handOver()
 		u.mu.Unlock()
+		if err != nil {
+			return err
+		}
 		data = data[n:]
-		if werr == nil {
-			noSpaceSince = time.Time{}
-			continue
-		}
-		if !errors.Is(werr, syscall.ENOSPC) {
-			return fmt.Errorf("write to the spool: %w", werr)
-		}
-		if noSpaceSince.IsZero() || n > 0 {
-			noSpaceSince = time.Now()
-		}
-		if time.Since(noSpaceSince) >= u.s.o.Wait {
-			return fmt.Errorf("%w (%v)", ErrSpoolFull, werr)
-		}
-		select {
-		case <-time.After(min(time.Second, u.s.o.Wait/4)):
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-u.s.bg.Done():
-			return ErrShuttingDown
-		}
 	}
 	return nil
 }
@@ -515,6 +500,20 @@ func (u *upload) finish(ctx context.Context, dst tree.Path, sum []byte) error {
 	}
 	if !u.plain { // Put checked it before receiving the body
 		if err := u.s.o.Tree.CheckPut(ctx, dst); err != nil {
+			return err
+		}
+	}
+	if len(u.tail) > 0 {
+		// The file's last segment is complete now: spool it before the
+		// uploader can take its slice. Nothing appends any more.
+		rv := u.recv
+		u.mu.Unlock()
+		err := u.writeTail(ctx, rv)
+		u.mu.Lock()
+		if err != nil {
+			u.fail(err)
+		}
+		if err := u.failure(); err != nil {
 			return err
 		}
 	}
@@ -640,7 +639,8 @@ func (u *upload) next() (*spooled, bool) {
 // spool's cuts sl into several, each starting on an encryption segment
 // boundary (ADR-0006). When a piece's Worker must wait longer than in place
 // (schedule.ErrFlooded) or is lost, the piece goes again, from the spool, to
-// another Worker; the bytes are the same, encrypted the same.
+// another Worker. Either way the spool's bytes are sent as they are: they
+// are encrypted already.
 func (u *upload) send(sl *spooled) ([]tree.Slice, error) {
 	f, err := os.Open(sl.path)
 	if err != nil {
@@ -665,8 +665,9 @@ func (u *upload) send(sl *spooled) ([]tree.Slice, error) {
 			slot.Release()
 			return posted, capacityError(w)
 		}
-		r := &abortable{r: io.NewSectionReader(f, pos, n), u: u}
-		slice, err := u.s.uploadSlice(slot, u.ch, u.content.key, sl.offset+pos, r, n)
+		stored := u.content.storedSize
+		r := &abortable{r: io.NewSectionReader(f, stored(pos), stored(n)), u: u}
+		slice, err := u.s.uploadSlice(slot, u.ch, sl.offset+pos, n, r, stored(n))
 		slot.Release()
 		if slice.Locations != nil {
 			posted = append(posted, slice)

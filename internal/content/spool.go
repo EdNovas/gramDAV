@@ -1,26 +1,37 @@
 package content
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
+
+	"gramdav/internal/encryption"
 )
 
 // The spool (CONTEXT.md: 暂存) keeps what uploads, plain PUTs and chunked
-// uploads, received until Telegram has confirmed it. Each upload has its own directory in
-// Options.SpoolDir, named spoolPrefix + its database ID, holding one file per
-// spooled slice, named after the file offset the slice starts at. A slice's
-// file is deleted as soon as Telegram has confirmed the slice; an upload's
-// directory when the upload ends.
+// uploads, received until Telegram has confirmed it. Each upload has its own
+// directory in Options.SpoolDir, named spoolPrefix + its database ID,
+// holding one file per spooled slice, named after the file offset the slice
+// starts at. A slice's file is deleted as soon as Telegram has confirmed the
+// slice; an upload's directory when the upload ends.
 //
-// Spooled slices hold the file's bytes as received (unencrypted): a slice
-// is encrypted on its way to Telegram (uploadSlice), and since encryption is
-// deterministic per file key and segment, a spooled slice can be uploaded
-// again, or cut into smaller slices at any segment boundary, without
-// changing a byte of what was stored before (ADR-0006). The master key that
-// would protect the spool lives on the same machine anyway.
+// Spooled slices hold the file's bytes as Telegram stores them: encrypted,
+// segment by segment, when the content is encrypted (ADR-0006), else as
+// received. A segment is encrypted once all its bytes have arrived, with
+// the index its file offset gives it, and written at its stored offset in
+// the slice's file (segment k of a slice at k*StoredSegmentSize). So a
+// spooled slice can be uploaded again, or cut into smaller slices at any
+// segment boundary, without encrypting anything again, and no byte of an
+// encrypted file's content is on local disk as it is. Until its segment is
+// complete, a byte waits in memory (upload.tail); the file's last, short
+// segment is encrypted when the upload finishes. A spooled slice's size
+// counts the file's bytes it holds, the tail's included.
 
 // spoolPrefix starts the name of every upload's spool directory.
 const spoolPrefix = "upload-"
@@ -79,6 +90,69 @@ func newSpooled(dir string, offset int64) (*spooled, error) {
 		return nil, fmt.Errorf("create spool file: %w", err)
 	}
 	return &spooled{offset: offset, path: path, f: f}, nil
+}
+
+// spool writes piece, the file's next bytes, into sp, the slice being
+// received, whose size does not count them yet, and returns how many of
+// them it took: all of them unencrypted; encrypted, those that fit in the
+// tail's segment, which it spools once that is complete. Call it with the
+// writing token.
+func (u *upload) spool(ctx context.Context, sp *spooled, piece []byte) (int, error) {
+	if u.content.key == nil {
+		return len(piece), u.writeAt(ctx, sp.f, piece, sp.size)
+	}
+	n := min(len(piece), encryption.SegmentSize-len(u.tail))
+	u.tail = append(u.tail, piece[:n]...)
+	if len(u.tail) < encryption.SegmentSize {
+		return n, nil
+	}
+	if err := u.writeTail(ctx, sp); err != nil {
+		u.tail = u.tail[:len(u.tail)-n]
+		return 0, err
+	}
+	return n, nil
+}
+
+// writeTail encrypts the tail, the last segment received, which ends in sp,
+// and writes it to sp's file. Call it with the writing token.
+func (u *upload) writeTail(ctx context.Context, sp *spooled) error {
+	k := sp.size / encryption.SegmentSize // the segment's number in the slice
+	u.sealed = u.content.key.EncryptSegment(u.sealed[:0], sp.offset/encryption.SegmentSize+k, u.tail)
+	if err := u.writeAt(ctx, sp.f, u.sealed, k*encryption.StoredSegmentSize); err != nil {
+		return err
+	}
+	u.tail = u.tail[:0]
+	return nil
+}
+
+// writeAt writes b at off of the spool file f. While the disk is full it
+// tries again, and fails with ErrSpoolFull once Options.Wait has passed
+// without progress.
+func (u *upload) writeAt(ctx context.Context, f *os.File, b []byte, off int64) error {
+	var noSpaceSince time.Time
+	for {
+		n, err := f.WriteAt(b, off)
+		b, off = b[n:], off+int64(n)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, syscall.ENOSPC) {
+			return fmt.Errorf("write to the spool: %w", err)
+		}
+		if noSpaceSince.IsZero() || n > 0 {
+			noSpaceSince = time.Now()
+		}
+		if time.Since(noSpaceSince) >= u.s.o.Wait {
+			return fmt.Errorf("%w (%v)", ErrSpoolFull, err)
+		}
+		select {
+		case <-time.After(min(time.Second, u.s.o.Wait/4)):
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-u.s.bg.Done():
+			return ErrShuttingDown
+		}
+	}
 }
 
 // received closes the slice's file for writing: it holds all it gets.

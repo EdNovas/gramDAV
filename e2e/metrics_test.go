@@ -318,7 +318,10 @@ func TestMetricsReportUploadsInProgressTheSlicesEachWorkerUploadsAndWhatTheSpool
 	// And a plain PUT waiting for Telegram too, its body in the spool.
 	plainData := randomBytes(14, 1<<20)
 	plain := putAsync(s, alice, davPath("alice", "small.bin"), plainData)
-	spooled := float64(len(chunkData) + len(plainData))
+	// The spool holds what both received in whole 64 KiB segments,
+	// encrypted (16 bytes longer each); the rest of the chunked upload's
+	// last segment waits in memory.
+	spooled := float64((len(chunkData)>>16 + len(plainData)>>16) * (1<<16 + 16))
 
 	eventually(t, "/metrics reports both uploads in progress and what the spool holds", func() bool {
 		m := scrape(t, s)

@@ -207,7 +207,7 @@ func (src Sources) uploads(ctx context.Context) ([]*family, error) {
 			add(float64(u.Chunked), "kind", "chunked").
 			add(float64(u.Plain), "kind", "plain"),
 		gauge("gramdav_spool_bytes",
-			"Bytes in the spool (upload.spool_dir): what uploads received and Telegram has not confirmed yet.").
+			"Bytes in the spool (upload.spool_dir): what uploads received and Telegram has not confirmed yet, as stored (encrypted segments when encryption is on).").
 			add(float64(u.SpoolBytes)),
 	}, nil
 }

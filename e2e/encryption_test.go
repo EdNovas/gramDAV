@@ -5,8 +5,13 @@ import (
 	"crypto/sha1"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"gramdav/internal/config"
@@ -145,4 +150,65 @@ func TestTurningEncryptionOffAffectsOnlyNewFiles(t *testing.T) {
 	s.Restart(t, func(c *config.Config) { c.Encryption.Enabled = true })
 	rc.MustRun(t, "check", "--download", encrypted, "alice:old")
 	rc.MustRun(t, "check", "--download", plain, "alice:new")
+}
+
+// spoolContent returns the content of every file in the server's spool, one
+// after the other.
+func spoolContent(t *testing.T, s *gramdavtest.Server) []byte {
+	t.Helper()
+	var all []byte
+	filepath.WalkDir(s.Config.Upload.SpoolDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil // files come and go while it walks
+		}
+		if b, err := os.ReadFile(p); err == nil {
+			all = append(all, b...)
+		}
+		return nil
+	})
+	return all
+}
+
+func TestTheSpoolOfEncryptedUploadsHoldsNoPlaintext(t *testing.T) {
+	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize))
+	var held atomic.Bool
+	held.Store(true)
+	release := make(chan struct{})
+	letGo := sync.OnceFunc(func() { held.Store(false); close(release) })
+	t.Cleanup(letGo)
+	holdSendDocument(s, held.Load, release)
+	// A chunked upload of a slice and a half and a plain PUT, both waiting
+	// for Telegram, with all they received in the spool.
+	chunked := randomBytes(21, testSliceBytes+testSliceBytes/2+1000)
+	expectStatus(t, s.Do(t, "MKCOL", uploadPath("alice", "up", ""), &alice, nil, ""), http.StatusCreated, "MKCOL")
+	expectStatus(t, s.Do(t, "PUT", uploadPath("alice", "up", chunk(0, len(chunked)-1)), &alice, nil, string(chunked)),
+		http.StatusCreated, "PUT chunk")
+	plain := randomBytes(22, 1<<20+77)
+	putDone := putAsync(s, alice, davPath("alice", "plain.bin"), plain)
+	eventually(t, "the spool holds what both uploads received", func() bool {
+		n, _ := spoolBytes(s)
+		return n >= int64(len(chunked)+len(plain)-2<<16)
+	})
+
+	spool := spoolContent(t, s)
+	for name, data := range map[string][]byte{"chunked upload": chunked, "plain PUT": plain} {
+		for off := 0; off+64 <= len(data); off += 1 << 16 {
+			if bytes.Contains(spool, data[off:off+64]) {
+				t.Errorf("the spool holds the %s's bytes at offset %d as they are", name, off)
+				break
+			}
+		}
+	}
+
+	letGo()
+	if status := <-putDone; status != http.StatusCreated {
+		t.Errorf("plain PUT: status %d, want 201", status)
+	}
+	expectStatus(t, moveUpload(t, s, alice, "up", "chunked.bin", nil), http.StatusCreated, "MOVE")
+	for name, data := range map[string][]byte{"chunked.bin": chunked, "plain.bin": plain} {
+		if got := s.Do(t, "GET", davPath("alice", name), &alice, nil, ""); got.Body != string(data) {
+			t.Errorf("GET %s returns %d bytes that differ from the %d written", name, len(got.Body), len(data))
+		}
+	}
+	expectEmptySpool(t, s)
 }

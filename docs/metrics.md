@@ -50,7 +50,7 @@ damaged files: 0
 | `gramdav_worker_uploading_slices` | gauge | `worker` | 正在上传的切片数（不超过 `concurrent_uploads`） |
 | `gramdav_worker_read_streams` | gauge | `worker` | 正在服务的读取流数（不超过 `read_streams`） |
 | `gramdav_uploads_in_progress` | gauge | `kind` | 进行中的上传数。`kind` 是 `chunked`（大文件的分块上传）或 `plain`（小文件的普通 PUT） |
-| `gramdav_spool_bytes` | gauge | | 暂存（`upload.spool_dir`）中的字节数：已收到、还没被 Telegram 确认的上传数据（分块上传和普通 PUT） |
+| `gramdav_spool_bytes` | gauge | | 暂存（`upload.spool_dir`）中的字节数：已收到、还没被 Telegram 确认的上传数据（分块上传和普通 PUT），按存储大小计（开启加密时是加密后的分段） |
 | `gramdav_read_block_seconds` | histogram | | 读取时取一个 1 MiB 块的耗时：从第一次请求到第一个应答，包括重发。桶的上界为 0.1、0.25、0.5、1、2、3、5、10、20、30、60 秒 |
 | `gramdav_read_block_resends_total` | counter | | 因超过 `read.resend_after` 没有应答而重发的块请求数 |
 | `gramdav_read_block_switches_total` | counter | | 因 Worker 被限流而换一个 Worker 重发的块请求数 |

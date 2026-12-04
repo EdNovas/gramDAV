@@ -150,30 +150,17 @@ func sliceCapacity(sliceSize int64, key *encryption.FileKey) int64 {
 	return encryption.SliceCapacity(sliceSize)
 }
 
-// uploadSlice uploads r, the file's bytes from offset on, as one slice to
-// ch, with the slot's Worker, as one document message, encrypted with key
-// unless it is nil. With a key, offset must be on a segment boundary, and r
-// must hold whole segments unless it ends the file. size is r's length if
-// known, else -1. If Telegram posted a message, the returned slice has its
+// uploadSlice uploads the size bytes of the file from offset on as one
+// slice to ch, with the slot's Worker, as one document message. r holds
+// them as stored, stored bytes: as the spool holds them, encrypted if the
+// content is. If Telegram posted a message, the returned slice has its
 // location, even with an error.
 //
 // It sends with the Store's background context: only the end of the Store
 // interrupts a slice halfway.
-func (s *Store) uploadSlice(slot *schedule.Slot, ch channel.Channel, key *encryption.FileKey, offset int64, r io.Reader, size int64) (tree.Slice, error) {
+func (s *Store) uploadSlice(slot *schedule.Slot, ch channel.Channel, offset, size int64, r io.Reader, stored int64) (tree.Slice, error) {
 	w := slot.Worker
-	plain := &countingReader{r: r}
-	var body io.Reader = plain
-	stored := size
-	if key != nil {
-		if offset%encryption.SegmentSize != 0 {
-			return tree.Slice{}, fmt.Errorf("encrypted slice at offset %d, not on a segment boundary", offset)
-		}
-		body = key.Encrypt(plain, offset/encryption.SegmentSize)
-		if size >= 0 {
-			stored = encryption.StoredSize(size)
-		}
-	}
-	cr := &countingReader{r: body}
+	cr := &countingReader{r: r}
 	msg, err := telegram.Upload(s.bg, slot.Client(), slot.Channel, cr, telegram.UploadOptions{
 		Size:        stored,
 		MaxParts:    int(w.Limits().UploadLimit / telegram.PartSize),
@@ -182,9 +169,12 @@ func (s *Store) uploadSlice(slot *schedule.Slot, ch channel.Channel, key *encryp
 	if err != nil {
 		return tree.Slice{}, err
 	}
-	sl := tree.Slice{Offset: offset, Size: plain.n, Locations: []tree.Location{{ChannelID: ch.ID, MessageID: msg.ID}}}
-	if msg.Document == nil || msg.Document.Size != cr.n {
-		return sl, fmt.Errorf("Telegram stored a document of another size than the %d bytes sent", cr.n)
+	sl := tree.Slice{Offset: offset, Size: size, Locations: []tree.Location{{ChannelID: ch.ID, MessageID: msg.ID}}}
+	if cr.n != stored {
+		return sl, fmt.Errorf("the spool held %d bytes of the slice, want %d", cr.n, stored)
+	}
+	if msg.Document == nil || msg.Document.Size != stored {
+		return sl, fmt.Errorf("Telegram stored a document of another size than the %d bytes sent", stored)
 	}
 	return sl, nil
 }

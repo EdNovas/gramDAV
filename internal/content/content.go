@@ -207,6 +207,16 @@ type newContent struct {
 	sealedKey []byte
 }
 
+// storedSize is how many bytes n bytes of the content take in Telegram,
+// and in the spool, from a segment boundary on: as many unencrypted, 16
+// more per segment encrypted.
+func (c newContent) storedSize(n int64) int64 {
+	if c.key == nil {
+		return n
+	}
+	return encryption.StoredSize(n)
+}
+
 // layout completes l, the slices of the content, with its format, key and
 // SHA-1. The empty content stays the zero Layout.
 func (c newContent) layout(l tree.Layout, sum []byte) tree.Layout {
