@@ -71,6 +71,23 @@ func TestPlainPutLimitAndChannelMessageCapDefaultAndCanBeSet(t *testing.T) {
 	}
 }
 
+func TestEncryptionIsOnUnlessTurnedOff(t *testing.T) {
+	cfg, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Encryption.Enabled {
+		t.Error("encryption is off without config")
+	}
+	cfg, err = load(t, base+"[webdav]\nquota = \"1 TiB\"\n[encryption]\nenabled = false\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Encryption.Enabled {
+		t.Error("encryption.enabled = false left encryption on")
+	}
+}
+
 func load(t *testing.T, text string) (config.Config, error) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "gramdav.toml")

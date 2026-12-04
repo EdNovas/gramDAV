@@ -7,20 +7,33 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"gramdav/internal/encryption"
 )
 
 // Format says how a content's slices hold the file's bytes. Every content
 // records its format, so new formats never break reading old files.
 type Format int16
 
-// FormatPlain stores the file's bytes as they are: slice i is the bytes
-// [Slices[i].Offset, Slices[i].Offset+Slices[i].Size) of the file.
-const FormatPlain Format = 1
+const (
+	// FormatPlain stores the file's bytes as they are: slice i is the
+	// bytes [Slices[i].Offset, Slices[i].Offset+Slices[i].Size) of the
+	// file.
+	FormatPlain Format = 1
+	// FormatEncrypted stores the file's bytes encrypted with the file key
+	// Layout.FileKey, in segments of encryption.SegmentSize bytes, as
+	// package encryption describes. Every slice starts on a segment
+	// boundary; Offset and Size still count the file's bytes.
+	FormatEncrypted Format = 2
+)
 
 // Layout is how one file's content is stored. Empty files have the zero
 // Layout: no slices, nothing in Telegram.
 type Layout struct {
 	Format Format
+	// FileKey is the file key sealed with the master key, for
+	// FormatEncrypted; nil for FormatPlain. The tree stores it as is.
+	FileKey []byte
 	// Size and SHA1 describe the file's bytes.
 	Size int64
 	SHA1 []byte
@@ -30,7 +43,8 @@ type Layout struct {
 
 // Slice is a consecutive piece of a file, stored as one document message.
 type Slice struct {
-	// Offset and Size are the bytes of the file the slice holds.
+	// Offset and Size are the bytes of the file the slice holds, before
+	// any encryption.
 	Offset int64
 	Size   int64
 	// Locations are the messages holding the slice. v1 writes one.
@@ -63,10 +77,25 @@ func (l Layout) check() error {
 	if len(l.SHA1) != 20 {
 		return errors.New("layout without SHA-1")
 	}
+	switch l.Format {
+	case FormatPlain:
+		if l.FileKey != nil {
+			return errors.New("unencrypted layout with a file key")
+		}
+	case FormatEncrypted:
+		if len(l.FileKey) == 0 {
+			return errors.New("encrypted layout without a file key")
+		}
+	default:
+		return fmt.Errorf("layout of unknown format %d", l.Format)
+	}
 	var next int64
 	for i, s := range l.Slices {
 		if s.Offset != next || s.Size <= 0 || len(s.Locations) == 0 {
 			return fmt.Errorf("slice %d of layout: offset %d, size %d, %d locations", i, s.Offset, s.Size, len(s.Locations))
+		}
+		if l.Format == FormatEncrypted && s.Offset%encryption.SegmentSize != 0 {
+			return fmt.Errorf("slice %d of encrypted layout starts at %d, not on a segment boundary", i, s.Offset)
 		}
 		next += s.Size
 	}
@@ -166,8 +195,8 @@ func insertContent(ctx context.Context, tx pgx.Tx, l Layout) (*int64, error) {
 		return nil, nil
 	}
 	var id int64
-	err := tx.QueryRow(ctx, "INSERT INTO contents (format, size, sha1) VALUES ($1, $2, $3) RETURNING id",
-		l.Format, l.Size, l.SHA1).Scan(&id)
+	err := tx.QueryRow(ctx, "INSERT INTO contents (format, file_key, size, sha1) VALUES ($1, $2, $3, $4) RETURNING id",
+		l.Format, l.FileKey, l.Size, l.SHA1).Scan(&id)
 	if err != nil {
 		return nil, fmt.Errorf("store content: %w", err)
 	}
@@ -211,7 +240,7 @@ func (s *Store) Layout(ctx context.Context, n Node) (Layout, error) {
 		return Layout{}, nil
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT c.format, c.size, c.sha1, s.seq, s.file_offset, s.size, l.channel_id, l.message_id
+		SELECT c.format, c.file_key, c.size, c.sha1, s.seq, s.file_offset, s.size, l.channel_id, l.message_id
 		FROM contents c
 		JOIN slices s ON s.content_id = c.id
 		JOIN slice_locations l ON l.content_id = s.content_id AND l.seq = s.seq
@@ -228,7 +257,7 @@ func (s *Store) Layout(ctx context.Context, n Node) (Layout, error) {
 			sl  Slice
 			loc Location
 		)
-		if err := rows.Scan(&l.Format, &l.Size, &l.SHA1, &seq, &sl.Offset, &sl.Size, &loc.ChannelID, &loc.MessageID); err != nil {
+		if err := rows.Scan(&l.Format, &l.FileKey, &l.Size, &l.SHA1, &seq, &sl.Offset, &sl.Size, &loc.ChannelID, &loc.MessageID); err != nil {
 			return Layout{}, fmt.Errorf("load layout: %w", err)
 		}
 		if seq == len(l.Slices) {

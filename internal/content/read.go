@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"gramdav/internal/channel"
+	"gramdav/internal/encryption"
 	"gramdav/internal/telegram"
 	"gramdav/internal/tree"
 	"gramdav/internal/worker"
@@ -27,9 +28,19 @@ type File struct {
 	// docs caches the documents of the messages read so far, as the
 	// channel's reader sees them.
 	docs map[tree.Location]telegram.Document
+	// key decrypts FormatEncrypted content; nil for FormatPlain.
+	key *encryption.FileKey
+	// last is the block fetched last, which the next encrypted segment
+	// may need again.
+	last struct {
+		slice int
+		off   int64
+		data  []byte
+	}
 }
 
-// Open opens the file n for reading.
+// Open opens the file n for reading. It reads the content in the format
+// the content records.
 func (s *Store) Open(ctx context.Context, n tree.Node) (*File, error) {
 	l, err := s.o.Tree.Layout(ctx, n)
 	if err != nil {
@@ -38,6 +49,15 @@ func (s *Store) Open(ctx context.Context, n tree.Node) (*File, error) {
 	f := &File{s: s, layout: l, readers: map[int64]*worker.Worker{}, docs: map[tree.Location]telegram.Document{}}
 	if len(l.Slices) == 0 {
 		return f, nil
+	}
+	switch l.Format {
+	case tree.FormatPlain:
+	case tree.FormatEncrypted:
+		if f.key, err = encryption.OpenFileKey(s.o.Key, l.FileKey); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("content of unknown format %d", l.Format)
 	}
 	if f.channels, err = channel.ByID(ctx, s.o.Pool); err != nil {
 		return nil, err
@@ -108,31 +128,76 @@ func (r *Reader) WriteTo(w io.Writer) (int64, error) {
 }
 
 // block returns the file's bytes from pos up to at most end, as far as one
-// block of the slice holding pos reaches. A block is the aligned
-// MaxGetFileLimit bytes of the slice's document that pos falls in, the only
-// request shape Telegram always accepts; what is not needed is cropped.
-//
-// TODO(04): for encrypted formats, map file offsets to stored offsets and
-// decrypt the segments the block holds.
+// block of the slice holding pos reaches (unencrypted), or as far as the
+// encryption segment holding pos reaches (encrypted).
 func (f *File) block(ctx context.Context, pos, end int64) ([]byte, error) {
 	slices := f.layout.Slices
 	i := sort.Search(len(slices), func(i int) bool { return slices[i].Offset+slices[i].Size > pos })
 	if i == len(slices) {
 		return nil, io.EOF
 	}
+	if f.key != nil {
+		return f.segment(ctx, i, pos, end)
+	}
 	sl := slices[i]
 	inSlice := pos - sl.Offset
 	blockOff := inSlice / telegram.MaxGetFileLimit * telegram.MaxGetFileLimit
-	want := min(telegram.MaxGetFileLimit, sl.Size-blockOff)
-	data, err := f.getFile(ctx, sl, blockOff)
+	data, err := f.storedBlock(ctx, i, blockOff)
+	if err != nil {
+		return nil, err
+	}
+	return data[inSlice-blockOff : min(int64(len(data)), end-sl.Offset-blockOff)], nil
+}
+
+// segment returns the file's bytes from pos up to at most end, as far as
+// the encryption segment holding pos reaches, from slice i. It fetches the
+// blocks that hold the segment (one or two) and decrypts only that segment.
+// A segment that fails authentication is an error wrapping
+// encryption.ErrCorrupt: none of its bytes are returned.
+func (f *File) segment(ctx context.Context, i int, pos, end int64) ([]byte, error) {
+	sl := f.layout.Slices[i]
+	k := (pos - sl.Offset) / encryption.SegmentSize // the segment's number in the slice
+	segOff := sl.Offset + k*encryption.SegmentSize  // its file offset
+	from := k * encryption.StoredSegmentSize        // its offset in the document
+	to := from + encryption.StoredSize(min(encryption.SegmentSize, sl.Offset+sl.Size-segOff))
+	var stored []byte
+	for b := from / telegram.MaxGetFileLimit * telegram.MaxGetFileLimit; b < to; b += telegram.MaxGetFileLimit {
+		data, err := f.storedBlock(ctx, i, b)
+		if err != nil {
+			return nil, err
+		}
+		stored = append(stored, data[max(from-b, 0):min(to-b, int64(len(data)))]...)
+	}
+	plain, err := f.key.Decrypt(nil, segOff/encryption.SegmentSize, stored)
+	if err != nil {
+		return nil, fmt.Errorf("slice %d: %w", i, err)
+	}
+	return plain[pos-segOff : min(int64(len(plain)), end-segOff)], nil
+}
+
+// storedBlock returns the block at off of slice i's document: the aligned
+// MaxGetFileLimit bytes there, the only request shape Telegram always
+// accepts, or fewer at the end of the document. It fails with ErrSliceLost
+// when the document is shorter than the slice must store.
+func (f *File) storedBlock(ctx context.Context, i int, off int64) ([]byte, error) {
+	if l := &f.last; l.data != nil && l.slice == i && l.off == off {
+		return l.data, nil
+	}
+	sl := f.layout.Slices[i]
+	size := sl.Size
+	if f.key != nil {
+		size = encryption.StoredSize(sl.Size)
+	}
+	want := min(telegram.MaxGetFileLimit, size-off)
+	data, err := f.getFile(ctx, sl, off)
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) < want {
-		return nil, fmt.Errorf("slice %d: Telegram returned %d bytes at offset %d, want %d: %w", i, len(data), blockOff, want, ErrSliceLost)
+		return nil, fmt.Errorf("slice %d: Telegram returned %d bytes at offset %d, want %d: %w", i, len(data), off, want, ErrSliceLost)
 	}
-	data = data[:want]
-	return data[inSlice-blockOff : min(want, end-sl.Offset-blockOff)], nil
+	f.last.slice, f.last.off, f.last.data = i, off, data[:want]
+	return data[:want], nil
 }
 
 // getFile reads the block at off of slice sl from its first readable

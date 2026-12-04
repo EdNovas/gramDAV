@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"gramdav/internal/channel"
+	"gramdav/internal/encryption"
 	"gramdav/internal/telegram"
 	"gramdav/internal/tree"
 	"gramdav/internal/worker"
@@ -65,6 +66,11 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 	if err != nil {
 		return false, err
 	}
+	format, key, sealedKey := tree.FormatPlain, (*encryption.FileKey)(nil), []byte(nil)
+	if s.o.Encrypt {
+		key, sealedKey = encryption.NewFileKey(s.o.Key)
+		format = tree.FormatEncrypted
+	}
 
 	// The upload runs on its own goroutine with a context that outlives
 	// the request, fed through a pipe from this one, which alone reads the
@@ -83,7 +89,7 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 		close(abandoned)
 	}
 	s.wg.Go(func() {
-		l, err := s.upload(s.bg, ch, pr, o.Size)
+		l, err := s.upload(s.bg, ch, key, pr, o.Size)
 		pr.CloseWithError(err)
 		select {
 		case results <- result{l, err}:
@@ -133,7 +139,7 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 		s.wg.Go(func() { s.deleteMessages(ch, l, "it does not match the request body") })
 		return false, fmt.Errorf("uploaded %d bytes of a %d-byte body", l.Size, n)
 	}
-	l.Format, l.SHA1 = tree.FormatPlain, sum
+	l.Format, l.FileKey, l.SHA1 = format, sealedKey, sum
 	// Commit even if the client has just gone: the content is complete.
 	created, err = s.o.Tree.PutFile(context.WithoutCancel(ctx), p, mtime, l)
 	if err != nil {
@@ -168,14 +174,16 @@ func (b *limitedBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// upload cuts r into slices and uploads each to ch, as a stream, with a
-// Worker chosen per slice and that Worker's slice size. size is r's length
-// if known, else -1. On failure it deletes the slices it posted.
+// upload cuts the file's bytes r into slices and uploads each to ch, as a
+// stream, with a Worker chosen per slice and that Worker's slice size. key
+// encrypts them unless it is nil; a slice then holds as many whole
+// encryption segments as fit in the slice size. size is r's length if
+// known, else -1. On failure it deletes the slices it posted. The returned
+// layout has no Format, FileKey or SHA1 yet.
 //
-// TODO(04): slice boundaries on encryption segments, format 2.
 // TODO(05): slices come from the spool instead of a request body.
 // TODO(06): the scheduler picks the Worker and handles flood waits.
-func (s *Store) upload(ctx context.Context, ch channel.Channel, r io.Reader, size int64) (l tree.Layout, err error) {
+func (s *Store) upload(ctx context.Context, ch channel.Channel, key *encryption.FileKey, r io.Reader, size int64) (l tree.Layout, err error) {
 	defer func() {
 		if err != nil {
 			s.deleteMessages(ch, l, "its upload failed")
@@ -192,12 +200,16 @@ func (s *Store) upload(ctx context.Context, ch channel.Channel, r io.Reader, siz
 		if err != nil {
 			return l, err
 		}
-		sliceSize := w.Limits().SliceSize
+		capacity := sliceCapacity(w.Limits().SliceSize, key)
+		if capacity <= 0 {
+			return l, fmt.Errorf("Worker %s: slice size %d is smaller than one encrypted segment (%d bytes)",
+				w.Name, w.Limits().SliceSize, encryption.StoredSegmentSize)
+		}
 		known := int64(-1)
 		if size >= 0 {
-			known = min(size-l.Size, sliceSize)
+			known = min(size-l.Size, capacity)
 		}
-		sl, err := s.uploadSlice(ctx, w, ch, l.Size, io.LimitReader(br, sliceSize), known)
+		sl, err := s.uploadSlice(ctx, w, ch, key, l.Size, io.LimitReader(br, capacity), known)
 		if sl.Locations != nil {
 			l.Slices = append(l.Slices, sl)
 			l.Size += sl.Size
@@ -208,21 +220,44 @@ func (s *Store) upload(ctx context.Context, ch channel.Channel, r io.Reader, siz
 	}
 }
 
-// uploadSlice uploads r as the slice of the file at offset to ch, with w,
-// as one document message. size is r's length if known, else -1. If
-// Telegram posted a message, the returned slice has its location, even with
-// an error.
-func (s *Store) uploadSlice(ctx context.Context, w *worker.Worker, ch channel.Channel, offset int64, r io.Reader, size int64) (tree.Slice, error) {
+// sliceCapacity is how many bytes of a file a slice of at most sliceSize
+// stored bytes holds: all of them unencrypted, whole segments encrypted.
+func sliceCapacity(sliceSize int64, key *encryption.FileKey) int64 {
+	if key == nil {
+		return sliceSize
+	}
+	return encryption.SliceCapacity(sliceSize)
+}
+
+// uploadSlice uploads r, the file's bytes from offset on, as one slice to
+// ch, with w, as one document message, encrypted with key unless it is nil.
+// With a key, offset must be on a segment boundary, and r must hold whole
+// segments unless it ends the file. size is r's length if known, else -1.
+// If Telegram posted a message, the returned slice has its location, even
+// with an error.
+func (s *Store) uploadSlice(ctx context.Context, w *worker.Worker, ch channel.Channel, key *encryption.FileKey, offset int64, r io.Reader, size int64) (tree.Slice, error) {
 	tc, _ := ch.For(w.ID)
-	cr := &countingReader{r: r}
+	plain := &countingReader{r: r}
+	var body io.Reader = plain
+	stored := size
+	if key != nil {
+		if offset%encryption.SegmentSize != 0 {
+			return tree.Slice{}, fmt.Errorf("encrypted slice at offset %d, not on a segment boundary", offset)
+		}
+		body = key.Encrypt(plain, offset/encryption.SegmentSize)
+		if size >= 0 {
+			stored = encryption.StoredSize(size)
+		}
+	}
+	cr := &countingReader{r: body}
 	msg, err := telegram.Upload(ctx, w.Client(), tc, cr, telegram.UploadOptions{
-		Size:     size,
+		Size:     stored,
 		MaxParts: int(w.Limits().UploadLimit / telegram.PartSize),
 	})
 	if err != nil {
 		return tree.Slice{}, err
 	}
-	sl := tree.Slice{Offset: offset, Size: cr.n, Locations: []tree.Location{{ChannelID: ch.ID, MessageID: msg.ID}}}
+	sl := tree.Slice{Offset: offset, Size: plain.n, Locations: []tree.Location{{ChannelID: ch.ID, MessageID: msg.ID}}}
 	if msg.Document == nil || msg.Document.Size != cr.n {
 		return sl, fmt.Errorf("Telegram stored a document of another size than the %d bytes sent", cr.n)
 	}

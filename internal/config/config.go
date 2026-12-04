@@ -32,7 +32,15 @@ type Config struct {
 	// them for it.
 	Worker Worker `toml:"worker"`
 	// Workers overrides settings for single Workers, by Worker name.
-	Workers map[string]WorkerOverride `toml:"workers"`
+	Workers    map[string]WorkerOverride `toml:"workers"`
+	Encryption Encryption                `toml:"encryption"`
+}
+
+// Encryption is the [encryption] section.
+type Encryption struct {
+	// Enabled makes new content encrypted (ADR-0006). Each file records
+	// whether it is, so turning this off leaves encrypted files readable.
+	Enabled bool `toml:"enabled"`
 }
 
 // Telegram is the [telegram] section: the API credentials from
@@ -103,6 +111,8 @@ func Default() Config {
 		WebDAV:   WebDAV{MaxPutSize: 64 << 20},
 		Channels: Channels{MaxMessages: 500_000},
 		Worker:   Worker{SliceSize: 1 << 30},
+
+		Encryption: Encryption{Enabled: true},
 	}
 }
 

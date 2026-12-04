@@ -38,6 +38,14 @@ api_hash = "0123456789abcdef0123456789abcdef"
 # messages. 500000 follows teldrive's default; Telegram publishes no limit.
 max_messages = 500000
 
+[encryption]
+# Encrypt the content of new files (AES-256-GCM, a random key per file,
+# sealed with the master key). Each file records whether it is encrypted, so
+# changing this only affects files written afterwards; files written while it
+# was on stay readable when it is off. File names in storage channels are
+# random either way.
+enabled = true
+
 [worker]
 # Settings for every Worker, unless [workers.NAME] overrides them.
 #

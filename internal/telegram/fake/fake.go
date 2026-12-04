@@ -17,7 +17,9 @@
 // Tests inject faults with [Telegram.Intercept] (flood waits, latency, any
 // error, on any method of any account), [Telegram.RevokeSessions] and
 // [Telegram.Ban], and change the world with [Telegram.SetPremium],
-// [Telegram.SetUploadMaxParts] and [Telegram.ExpireFileReferences]. To
+// [Telegram.SetUploadMaxParts] and [Telegram.ExpireFileReferences], and
+// damage stored content with [Telegram.DeleteMessage] and
+// [Telegram.CorruptByte]. To
 // extend the fake for a new test, add a method on Telegram that changes or
 // inspects state under t.mu; keep the Telegram rule it models documented
 // here.
@@ -747,6 +749,19 @@ func (t *Telegram) DeleteMessage(channelID int64, id int) {
 	if x := t.channels[channelID]; x != nil {
 		x.deleteMessage(t, id)
 	}
+}
+
+// CorruptByte inverts the byte at offset of the document of a message, as
+// damage on Telegram's side would, for tests of corrupted content. Every
+// later read of the document sees the changed byte.
+func (t *Telegram) CorruptByte(channelID int64, id int, offset int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	x := t.channels[channelID]
+	if x == nil || x.messages[id] == nil {
+		panic(fmt.Sprintf("fake telegram: no message %d in channel %d", id, channelID))
+	}
+	t.documents[x.messages[id].doc].data[offset] ^= 0xff
 }
 
 func (c *client) Close() error {
