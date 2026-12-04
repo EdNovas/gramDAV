@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -533,5 +534,32 @@ func TestMetricsReportTheMessagesAndBytesOfEachStorageChannelAndWhetherItTakesNe
 		expectMetric(t, m, want[0], "gramdav_channel_messages", "channel", title)
 		expectMetric(t, m, want[1], "gramdav_channel_used_bytes", "channel", title)
 		expectMetric(t, m, want[2], "gramdav_channel_writable", "channel", title)
+	}
+}
+
+// documentedMetric matches a row of the metrics table in docs/metrics.md:
+// | `name` | type | ...
+var documentedMetric = regexp.MustCompile("(?m)^\\| `(gramdav_[a-z_]+)` \\| (counter|gauge|histogram) \\|")
+
+func TestEveryMetricServedIsDocumentedWithItsTypeAndNothingElseIs(t *testing.T) {
+	s, _, _ := startWithStorage(t)
+	served := scrape(t, s).types
+	doc, err := os.ReadFile(filepath.Join("..", "docs", "metrics.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	documented := map[string]string{}
+	for _, m := range documentedMetric.FindAllStringSubmatch(string(doc), -1) {
+		documented[m[1]] = m[2]
+	}
+	for name, typ := range served {
+		if documented[name] != typ {
+			t.Errorf("/metrics serves %s (%s); docs/metrics.md lists it as %q", name, typ, documented[name])
+		}
+	}
+	for name := range documented {
+		if served[name] == "" {
+			t.Errorf("docs/metrics.md lists %s, which /metrics does not serve", name)
+		}
 	}
 }
