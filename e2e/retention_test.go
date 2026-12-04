@@ -3,6 +3,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -249,6 +250,69 @@ func TestPurgeInterruptedByARestartLeavesNoRecordOfDeletedMessages(t *testing.T)
 	if exists(t, s, alice, "a.bin") {
 		t.Error("a.bin is back after the restart")
 	}
+}
+
+func TestDeletingADirectoryOfManyFilesReturnsAtOnceAndThePurgeCleansUpLater(t *testing.T) {
+	s, alice, _ := startWithStorage(t, gramdavtest.WithPurgeInterval(20*time.Millisecond))
+	// Hold the purge inside a deletion, so that it runs no statements while
+	// they are counted.
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "blocker"), &alice, nil, "blocker"), http.StatusCreated, "PUT blocker")
+	expectStatus(t, s.Do(t, "DELETE", davPath("alice", "blocker"), &alice, nil, ""), http.StatusNoContent, "DELETE blocker")
+	var deletes atomic.Int64
+	purging, release := make(chan struct{}), make(chan struct{})
+	s.Telegram.Intercept(func(ctx context.Context, c fake.Call) error {
+		if c.Method == fake.MethodDeleteMessages && deletes.Add(1) == 1 {
+			close(purging)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	})
+	s.Clock.Advance(retention + time.Minute)
+	<-purging
+	fill := func(dir string, files int) {
+		t.Helper()
+		for _, d := range []string{dir, dir + "/sub"} {
+			expectStatus(t, s.Do(t, "MKCOL", davPath("alice", d), &alice, nil, ""), http.StatusCreated, "MKCOL "+d)
+		}
+		for i := range files {
+			p := fmt.Sprintf("%s/f%04d", dir, i)
+			if i%2 == 1 {
+				p = fmt.Sprintf("%s/sub/f%04d", dir, i)
+			}
+			if resp := s.Do(t, "PUT", davPath("alice", p), &alice, nil, p); resp.Status != http.StatusCreated {
+				t.Fatalf("PUT %s: status %d", p, resp.Status)
+			}
+		}
+	}
+	fill("small", 2)
+	fill("big", 500)
+	statementsToDelete := func(dir string) int64 {
+		t.Helper()
+		before := s.Statements()
+		expectStatus(t, s.Do(t, "DELETE", davPath("alice", dir)+"/", &alice, nil, ""), http.StatusNoContent, "DELETE "+dir)
+		return s.Statements() - before
+	}
+
+	small := statementsToDelete("small")
+	big := statementsToDelete("big")
+
+	if big != small {
+		t.Errorf("deleting a directory of 500 files ran %d statements; deleting one of 2 files ran %d", big, small)
+	}
+	if n := deletes.Load(); n != 1 {
+		t.Errorf("deleting directories sent %d message deletions to Telegram, want none", n-1)
+	}
+	if n := messageCount(s); n != 503 {
+		t.Errorf("right after the deletes the channels hold %d messages, want all 503 still", n)
+	}
+	close(release)
+	eventually(t, "the purge deletes every message and record", func() bool {
+		return messageCount(s) == 0 && recordedMessages(t, s) == 0
+	})
 }
 
 func TestPurgeWaitsOutFloodWaitsWhileReadsAndWritesGoOn(t *testing.T) {
