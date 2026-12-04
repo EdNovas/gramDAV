@@ -450,8 +450,14 @@ func TestAPlainPutWhoseWorkerMustWaitLongerThanInPlaceIsSentAgainFromTheSpoolByA
 		t.Errorf("storage channels hold %d messages, want the old content's and one per slice, none twice and no orphan: %d", got, want)
 	}
 	phone, at := flood.phone.Load().(string), flood.at.Load().(time.Time)
-	if after := calls.by(phone, at); len(after) != 0 {
-		t.Errorf("the Worker flooded for 10 minutes made %d more calls since, want none", len(after))
+	resent := calls.by(s.Phone(otherWorker(s, phone)), at)
+	if len(resent) == 0 {
+		t.Fatal("the other Worker made no calls after the flood wait began, want it to send the slice again")
+	}
+	// Parts of the slice sent in parallel with the one that got the flood
+	// wait may still go out; nothing may once the other Worker took over.
+	if after := calls.by(phone, resent[0].at); len(after) != 0 {
+		t.Errorf("the Worker flooded for 10 minutes made %d more calls since the other took the slice over, want none", len(after))
 	}
 }
 
