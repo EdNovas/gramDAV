@@ -27,6 +27,7 @@ import (
 	"gramdav/internal/db"
 	"gramdav/internal/integrity"
 	"gramdav/internal/masterkey"
+	"gramdav/internal/metrics"
 	"gramdav/internal/retention"
 	"gramdav/internal/schedule"
 	"gramdav/internal/telegram"
@@ -214,6 +215,7 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/dav/", dav)
+	mux.Handle("/metrics", metrics.Handler(metrics.Sources{Pool: pool, Config: cfg, Workers: workers, Log: log}))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
