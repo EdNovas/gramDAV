@@ -122,7 +122,7 @@ func (h *Handler) failUpload(q *request, err error) {
 		http.Error(q.w, err.Error(), http.StatusMethodNotAllowed)
 	case errors.Is(err, content.ErrChunkGap):
 		http.Error(q.w, err.Error(), http.StatusBadRequest)
-	case errors.Is(err, content.ErrSpoolFull), errors.Is(err, content.ErrShuttingDown):
+	case errors.Is(err, content.ErrSpoolFull), errors.Is(err, content.ErrShuttingDown), errors.Is(err, content.ErrDailyCap):
 		http.Error(q.w, err.Error(), http.StatusServiceUnavailable)
 	case errors.Is(err, content.ErrNotConfirmed):
 		http.Error(q.w, err.Error(), http.StatusLocked)

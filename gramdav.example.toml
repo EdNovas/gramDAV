@@ -79,8 +79,22 @@ pg_dump = "pg_dump"
 # while serving) uses its limit instead, with a warning in the log. Changing
 # it only affects new files.
 slice_size = "1 GiB"
+# How many slices a Worker uploads at once. Each slice of an upload goes to a
+# Worker that is free, not told by Telegram to wait (flood wait), and below
+# its daily cap if one is.
+concurrent_uploads = 1
+# How much a Worker uploads in a day, counted as uploaded to Telegram. This
+# is a guess at what Telegram tolerates; it publishes no limit. The cap is
+# soft: once every Worker has reached it, new chunked uploads (large files)
+# are refused with 503 until the next day, but uploads already started and
+# plain PUTs (small files) go on, and count.
+daily_cap = "100 GB"
+# Time zone whose midnight starts a new day for daily caps (an IANA name
+# such as "Europe/Berlin").
+daily_cap_timezone = "UTC"
 
-# Overrides for the Worker named premium-worker.
+# Overrides for the Worker named premium-worker: slice_size,
+# concurrent_uploads and daily_cap.
 [workers.premium-worker]
 slice_size = "3000 MiB"
 

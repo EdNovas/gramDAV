@@ -206,7 +206,8 @@ func (h *Handler) failContent(q *request, err error) bool {
 		http.Error(q.w, err.Error()+"; `gramdav damaged` lists damaged files", http.StatusGone)
 	case errors.As(err, &be):
 		http.Error(q.w, err.Error(), http.StatusBadRequest)
-	case errors.Is(err, content.ErrTimeout), errors.Is(err, content.ErrNoWorker):
+	case errors.Is(err, content.ErrTimeout), errors.Is(err, content.ErrNoWorker),
+		errors.Is(err, content.ErrNoWorkerFree), errors.Is(err, content.ErrFlooded):
 		http.Error(q.w, err.Error(), http.StatusServiceUnavailable)
 	case isAuthLost(err):
 		// The Worker is disabled now; another one may take the retry.

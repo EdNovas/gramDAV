@@ -19,6 +19,10 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 
+	// Time zones for daily_cap_timezone, also where the system has none
+	// (minimal container images).
+	_ "time/tzdata"
+
 	"gramdav/internal/encryption"
 )
 
@@ -104,12 +108,24 @@ type Worker struct {
 	// uploaded to Telegram (encryption overhead included). A Worker whose
 	// Telegram upload limit is smaller uses its limit instead.
 	SliceSize Size `toml:"slice_size"`
+	// ConcurrentUploads is how many slices a Worker uploads at once.
+	ConcurrentUploads int `toml:"concurrent_uploads"`
+	// DailyCap is how much a Worker uploads in a day (CONTEXT.md: 每日上限),
+	// counted as uploaded to Telegram. It is a soft cap: once every Worker
+	// has reached it, new chunked uploads are refused, but uploads in
+	// progress and plain PUTs go on.
+	DailyCap Size `toml:"daily_cap"`
+	// DailyCapTimezone is the time zone (IANA name, such as
+	// "Europe/Berlin") whose midnight starts a new day for DailyCap.
+	DailyCapTimezone string `toml:"daily_cap_timezone"`
 }
 
 // WorkerOverride is a [workers.NAME] section. Zero values mean "as in
 // [worker]".
 type WorkerOverride struct {
-	SliceSize Size `toml:"slice_size"`
+	SliceSize         Size `toml:"slice_size"`
+	ConcurrentUploads int  `toml:"concurrent_uploads"`
+	DailyCap          Size `toml:"daily_cap"`
 }
 
 // Channels is the [channels] section: storage channels.
@@ -134,6 +150,32 @@ func (c Config) SliceSize(worker string) Size {
 		return o
 	}
 	return c.Worker.SliceSize
+}
+
+// ConcurrentUploads is how many slices the named Worker uploads at once.
+func (c Config) ConcurrentUploads(worker string) int {
+	if o := c.Workers[worker].ConcurrentUploads; o > 0 {
+		return o
+	}
+	return c.Worker.ConcurrentUploads
+}
+
+// DailyCap is the named Worker's daily cap.
+func (c Config) DailyCap(worker string) Size {
+	if o := c.Workers[worker].DailyCap; o > 0 {
+		return o
+	}
+	return c.Worker.DailyCap
+}
+
+// DailyCapLocation is the time zone whose midnight starts a new day for
+// daily caps.
+func (c Config) DailyCapLocation() *time.Location {
+	loc, err := time.LoadLocation(c.Worker.DailyCapTimezone)
+	if err != nil {
+		return time.UTC // validate refuses such a config
+	}
+	return loc
 }
 
 // Database is the [database] section.
@@ -166,7 +208,8 @@ func Default() Config {
 		HTTP:     HTTP{Listen: "127.0.0.1:8080"},
 		WebDAV:   WebDAV{MaxPutSize: 64 << 20},
 		Channels: Channels{MaxMessages: 500_000},
-		Worker:   Worker{SliceSize: 1 << 30},
+		// Spec: one slice at a time, 100 GB a day, a day in UTC.
+		Worker: Worker{SliceSize: 1 << 30, ConcurrentUploads: 1, DailyCap: 100e9, DailyCapTimezone: "UTC"},
 		// Spec: deleted and overwritten content is kept for 7 days.
 		Retention: Retention{Period: Duration(7 * 24 * time.Hour)},
 
@@ -266,9 +309,24 @@ func (c Config) validate() error {
 	if c.Backup.PgDump == "" {
 		errs = append(errs, errors.New("backup.pg_dump must not be empty"))
 	}
+	if c.Worker.ConcurrentUploads <= 0 {
+		errs = append(errs, errors.New("worker.concurrent_uploads must be positive"))
+	}
+	if c.Worker.DailyCap <= 0 {
+		errs = append(errs, errors.New("worker.daily_cap must be positive"))
+	}
+	if _, err := time.LoadLocation(c.Worker.DailyCapTimezone); err != nil || c.Worker.DailyCapTimezone == "" {
+		errs = append(errs, fmt.Errorf("worker.daily_cap_timezone %q is not a time zone such as \"UTC\" or \"Europe/Berlin\"", c.Worker.DailyCapTimezone))
+	}
 	for name, o := range c.Workers {
 		if o.SliceSize < 0 {
 			errs = append(errs, fmt.Errorf("workers.%s.slice_size must not be negative", name))
+		}
+		if o.ConcurrentUploads < 0 {
+			errs = append(errs, fmt.Errorf("workers.%s.concurrent_uploads must not be negative", name))
+		}
+		if o.DailyCap < 0 {
+			errs = append(errs, fmt.Errorf("workers.%s.daily_cap must not be negative", name))
 		}
 	}
 	if c.Upload.SpoolDir == "" {

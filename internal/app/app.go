@@ -152,7 +152,14 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		return nil, err
 	}
 	files := tree.NewStore(pool)
-	sched := schedule.New(schedule.Options{Workers: workers.Workers, MaxInPlaceWait: opts.MaxInPlaceWait})
+	sched, err := schedule.New(ctx, schedule.Options{
+		Workers: workers.Workers, Pool: pool, Config: cfg, MaxInPlaceWait: opts.MaxInPlaceWait, Now: opts.Now, Log: log,
+	})
+	if err != nil {
+		workers.Close()
+		pool.Close()
+		return nil, err
+	}
 	contents, err := content.New(ctx, content.Options{
 		Tree:               files,
 		Pool:               pool,

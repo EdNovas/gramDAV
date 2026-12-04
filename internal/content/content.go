@@ -103,6 +103,13 @@ type Store struct {
 var (
 	// ErrNoWorker means no Worker is connected that could do the transfer.
 	ErrNoWorker = schedule.ErrNoWorker
+	// ErrNoWorkerFree means every Worker that could take a plain PUT
+	// stayed busy or flood-waited for Options.Wait.
+	ErrNoWorkerFree = schedule.ErrNoWorkerFree
+	// ErrFlooded means a plain PUT's Worker must wait for Telegram longer
+	// than an upload waits in place. The client sends the file again, and
+	// another Worker takes it.
+	ErrFlooded = schedule.ErrFlooded
 	// ErrSliceLost means a slice's message no longer exists or holds no
 	// document.
 	ErrSliceLost = errors.New("a slice of the file is lost from its storage channel")

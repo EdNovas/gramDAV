@@ -3,7 +3,9 @@
 //
 // Uploads ask for a [Slot] per slice ([Scheduler.Upload]): a Worker that is
 // connected, a member of the storage channel, not flood-waited, and below
-// its number of concurrent uploads. When there is none, Upload waits.
+// its number of concurrent uploads (config worker.concurrent_uploads),
+// preferably one below its daily cap (cap.go), else the first by name.
+// When there is none, Upload waits.
 //
 // Flood waits: whoever gets one from Telegram reports it
 // ([Scheduler.FloodWait], or [Slot.OnFloodWait] for uploads). The Worker then
@@ -20,13 +22,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"gramdav/internal/channel"
+	"gramdav/internal/config"
 	"gramdav/internal/telegram"
 	"gramdav/internal/worker"
 )
@@ -53,9 +60,18 @@ type Options struct {
 	// Workers returns the Workers that can be used now
 	// (worker.Manager.Workers).
 	Workers func() []*worker.Worker
+	// Pool keeps what each Worker uploaded today.
+	Pool *pgxpool.Pool
+	// Config gives each Worker's concurrent uploads and daily cap, and
+	// the time zone of a day.
+	Config config.Config
 	// MaxInPlaceWait is the longest flood wait an upload waits out with
 	// the same Worker; default DefaultMaxInPlaceWait.
 	MaxInPlaceWait time.Duration
+	// Now is the clock of days; default time.Now. Flood waits go by
+	// real time.
+	Now func() time.Time
+	Log *slog.Logger
 }
 
 // DefaultMaxInPlaceWait is the default of Options.MaxInPlaceWait (spec:
@@ -78,14 +94,27 @@ type state struct {
 	uploading int // slices being uploaded
 	// floodUntil is when the Worker's last flood wait ends.
 	floodUntil time.Time
+	// uploaded is how many bytes the Worker uploaded on day.
+	day      time.Time
+	uploaded int64
 }
 
-// New returns a Scheduler.
-func New(o Options) *Scheduler {
+// New returns a Scheduler that knows what the Workers uploaded today.
+func New(ctx context.Context, o Options) (*Scheduler, error) {
 	if o.MaxInPlaceWait <= 0 {
 		o.MaxInPlaceWait = DefaultMaxInPlaceWait
 	}
-	return &Scheduler{o: o, changed: make(chan struct{}), state: map[int64]*state{}}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	if o.Log == nil {
+		o.Log = slog.Default()
+	}
+	s := &Scheduler{o: o, changed: make(chan struct{}), state: map[int64]*state{}}
+	if err := s.loadUsage(ctx); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // Workers returns the Workers that can be used now.
@@ -190,6 +219,8 @@ type Slot struct {
 	// Channel is the storage channel as the Worker sees it.
 	Channel telegram.Channel
 	once    sync.Once
+	// sent counts the bytes of the parts Telegram accepted.
+	sent atomic.Int64
 }
 
 // UploadOptions tune Upload.
@@ -220,8 +251,9 @@ func (s *Scheduler) Upload(ctx context.Context, ch channel.Channel, o UploadOpti
 			return nil, ErrNoWorker
 		}
 		now := time.Now()
+		today := s.today()
 		s.mu.Lock()
-		if w := s.pickLocked(members, now); w != nil {
+		if w := s.pickLocked(members, now, today); w != nil {
 			s.stateLocked(w).uploading++
 			s.mu.Unlock()
 			tc, _ := ch.For(w.ID)
@@ -251,28 +283,40 @@ func (s *Scheduler) Upload(ctx context.Context, ch channel.Channel, o UploadOpti
 }
 
 // pickLocked returns the Worker of members that takes the next slice, or
-// nil if all are busy or flood-waited.
-func (s *Scheduler) pickLocked(members []*worker.Worker, now time.Time) *worker.Worker {
+// nil if all are busy or flood-waited: of the free ones, those below their
+// daily cap first, then those with fewer slices in progress, then by name.
+func (s *Scheduler) pickLocked(members []*worker.Worker, now, today time.Time) *worker.Worker {
 	var free []*worker.Worker
 	for _, w := range members {
 		st := s.stateLocked(w)
-		if st.uploading < 1 && !st.floodUntil.After(now) {
+		if st.uploading < s.o.Config.ConcurrentUploads(w.Name) && !st.floodUntil.After(now) {
 			free = append(free, w)
 		}
 	}
 	if len(free) == 0 {
 		return nil
 	}
+	capped := func(w *worker.Worker) int {
+		if s.cappedLocked(w, today) {
+			return 1
+		}
+		return 0
+	}
 	slices.SortStableFunc(free, func(a, b *worker.Worker) int {
-		return cmp.Or(cmp.Compare(s.stateLocked(a).uploading, s.stateLocked(b).uploading), strings.Compare(a.Name, b.Name))
+		return cmp.Or(
+			cmp.Compare(capped(a), capped(b)),
+			cmp.Compare(s.stateLocked(a).uploading, s.stateLocked(b).uploading),
+			strings.Compare(a.Name, b.Name))
 	})
 	return free[0]
 }
 
-// Release ends the slot. Releasing it again does nothing.
+// Release ends the slot, and counts what it uploaded toward its Worker's
+// daily cap. Releasing it again does nothing.
 func (sl *Slot) Release() {
 	sl.once.Do(func() {
 		s := sl.s
+		s.addUploaded(sl.Worker, sl.sent.Load())
 		s.mu.Lock()
 		s.stateLocked(sl.Worker).uploading--
 		s.broadcastLocked()
@@ -298,7 +342,8 @@ func (sl *Slot) flooded(left time.Duration) error {
 
 // Client is the slot's Worker's Telegram client for uploading: before it
 // sends anything, it waits out the Worker's flood wait, or fails with
-// ErrFlooded when that is longer than an upload waits in place.
+// ErrFlooded when that is longer than an upload waits in place. It counts
+// what it uploads for the daily cap.
 func (sl *Slot) Client() telegram.Client {
 	return &uploadClient{Client: sl.Worker.Client(), slot: sl}
 }
@@ -312,7 +357,11 @@ func (c *uploadClient) SaveFilePart(ctx context.Context, p telegram.FilePart) er
 	if err := c.slot.waitInPlace(ctx); err != nil {
 		return err
 	}
-	return c.Client.SaveFilePart(ctx, p)
+	err := c.Client.SaveFilePart(ctx, p)
+	if err == nil {
+		c.slot.sent.Add(int64(len(p.Bytes)))
+	}
+	return err
 }
 
 func (c *uploadClient) SendDocument(ctx context.Context, ch telegram.Channel, f telegram.UploadedFile) (telegram.Message, error) {

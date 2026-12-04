@@ -55,6 +55,49 @@ func TestSliceSizeDefaultsToOneGiBAndCanBeSetPerWorker(t *testing.T) {
 	}
 }
 
+func TestConcurrentUploadsAndDailyCapDefaultToSpecAndCanBeSetPerWorker(t *testing.T) {
+	cfg, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, c := cfg.ConcurrentUploads("alice"), cfg.DailyCap("alice"); n != 1 || c != 100e9 {
+		t.Errorf("without config: %d concurrent uploads, daily cap %v; want 1 and 100 GB", n, c)
+	}
+	if loc := cfg.DailyCapLocation(); loc.String() != "UTC" {
+		t.Errorf("without config the daily cap resets at midnight %s, want UTC", loc)
+	}
+	cfg, err = load(t, base+"[webdav]\nquota = \"1 TiB\"\n"+
+		"[worker]\nconcurrent_uploads = 2\ndaily_cap = \"50 GB\"\ndaily_cap_timezone = \"Asia/Shanghai\"\n"+
+		"[workers.bob]\nconcurrent_uploads = 3\ndaily_cap = \"1 TB\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, c := cfg.ConcurrentUploads("alice"), cfg.DailyCap("alice"); n != 2 || c != 50e9 {
+		t.Errorf("alice: %d concurrent uploads, daily cap %v; want 2 and 50 GB", n, c)
+	}
+	if n, c := cfg.ConcurrentUploads("bob"), cfg.DailyCap("bob"); n != 3 || c != 1e12 {
+		t.Errorf("bob: %d concurrent uploads, daily cap %v; want 3 and 1 TB", n, c)
+	}
+	if loc := cfg.DailyCapLocation(); loc.String() != "Asia/Shanghai" {
+		t.Errorf("daily cap time zone %s, want Asia/Shanghai", loc)
+	}
+	for _, bad := range []string{
+		"[worker]\nconcurrent_uploads = 0\n", "[worker]\ndaily_cap = \"0\"\n", "[worker]\ndaily_cap_timezone = \"Mars/Olympus\"\n",
+		"[worker]\ndaily_cap_timezone = \"\"\n", "[workers.bob]\nconcurrent_uploads = -1\n",
+	} {
+		if _, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n"+bad); err == nil {
+			t.Errorf("config %q was accepted", bad)
+		}
+	}
+	example, err := config.Load("../../gramdav.example.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def := config.Default().Worker; example.Worker != def {
+		t.Errorf("the example config sets [worker] %+v, want the defaults %+v", example.Worker, def)
+	}
+}
+
 func TestPlainPutLimitAndChannelMessageCapDefaultAndCanBeSet(t *testing.T) {
 	cfg, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n")
 	if err != nil {

@@ -70,6 +70,10 @@ var (
 	// ErrNotConfirmed means Telegram has not confirmed every slice of the
 	// upload yet.
 	ErrNotConfirmed = errors.New("Telegram has not confirmed every slice of the upload yet; try again")
+	// ErrDailyCap means every Worker has uploaded its daily cap today; new
+	// chunked uploads start again tomorrow. Files rclone sends as plain
+	// PUTs are still taken.
+	ErrDailyCap = errors.New("every Worker has reached its daily upload cap; try again tomorrow")
 
 	errCancelled = errors.New("the upload was cancelled")
 	errIdle      = errors.New("the upload was idle for too long")
@@ -120,6 +124,9 @@ type upload struct {
 // the channel's Workers; each slice goes to whichever Worker the scheduler
 // picks, and one with smaller slices cuts it smaller (send). An upload by
 // that name that failed is replaced; a committed one is forgotten.
+//
+// Once every Worker has reached its daily cap, it refuses new uploads with
+// ErrDailyCap; an upload begun before goes on.
 func (s *Store) BeginUpload(ctx context.Context, credential, name string) error {
 	key := uploadKey{credential, name}
 	s.uploadsMu.Lock()
@@ -129,6 +136,9 @@ func (s *Store) BeginUpload(ctx context.Context, credential, name string) error 
 			return ErrUploadExists
 		}
 		delete(s.uploads, key)
+	}
+	if s.o.Schedule.CapReached() {
+		return ErrDailyCap
 	}
 	ch, nc, err := s.place(ctx)
 	if err != nil {

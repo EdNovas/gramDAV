@@ -3,6 +3,7 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -208,7 +209,7 @@ func TestAWorkerWithSmallerSlicesThatTakesOverCutsTheSpooledSliceSmaller(t *test
 	}))
 	// Each 8.1 MB slice of w1 is 16 parts and a message: the 20th upload
 	// call is in w1's second slice, if w1 has it.
-	flood := &floodOnce{n: 20,flood: &telegram.FloodWaitError{Duration: 10 * time.Minute, Premium: true}}
+	flood := &floodOnce{n: 20, flood: &telegram.FloodWaitError{Duration: 10 * time.Minute, Premium: true}}
 	logCalls(s, flood.intercept)
 	local := writeLocal(t, map[string][]byte{"big.bin": randomBytes(1, chunkedSize)})
 
@@ -232,5 +233,48 @@ func TestAWorkerWithSmallerSlicesThatTakesOverCutsTheSpooledSliceSmaller(t *test
 	if big < 1 || small <= spooled-big || big+small >= 3*spooled {
 		t.Errorf("storage channels hold %d messages larger than w2's slices and %d smaller, want w1's slices before the flood wait and the rest of the %d spooled slices cut in three by w2",
 			big, small, spooled)
+	}
+}
+
+func TestOnceEveryWorkerReachedItsDailyCapNewChunkedUploadsGet503WhilePlainPutsGoOnAndCount(t *testing.T) {
+	const zone = "Asia/Shanghai" // UTC+8: its midnight is not UTC's
+	s, alice, rc := startWithStorage(t, gramdavtest.WithConfig(func(c *config.Config) {
+		c.Worker.DailyCap = 1 << 20
+		c.Worker.DailyCapTimezone = zone
+	}))
+	// Start ten minutes before midnight in that zone, which is 16:00 UTC.
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := s.Clock.Now().In(loc)
+	midnight := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, loc)
+	s.Clock.Advance(midnight.Add(-10 * time.Minute).Sub(now))
+	mkcol := func(name string) int {
+		return s.Do(t, "MKCOL", uploadPath("alice", name, ""), &alice, nil, "").Status
+	}
+
+	// Each plain PUT takes a Worker over its cap: the second goes to the
+	// Worker still under it.
+	old := randomBytes(1, 3<<19)
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "a.bin"), &alice, nil, string(old)), http.StatusCreated, "first PUT")
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "b.bin"), &alice, nil, string(randomBytes(2, 3<<19))), http.StatusCreated, "second PUT")
+
+	if got := mkcol("capped"); got != http.StatusServiceUnavailable {
+		t.Errorf("MKCOL once every Worker is over its daily cap: status %d, want 503", got)
+	}
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "c.bin"), &alice, nil, "small"), http.StatusCreated, "PUT over the cap")
+	// rclone overwriting a.bin with a large file gets the 503 too, and
+	// a.bin keeps its content.
+	if _, err := rc.Run("copy", writeLocal(t, map[string][]byte{"a.bin": randomBytes(3, chunkedSize)}), "alice:"); err == nil {
+		t.Error("rclone uploaded a large file in chunks although every Worker is over its daily cap")
+	}
+	if got := s.Do(t, "GET", davPath("alice", "a.bin"), &alice, nil, ""); got.Body != string(old) {
+		t.Errorf("after the refused upload, GET a.bin returns %d bytes, want the old %d", len(got.Body), len(old))
+	}
+
+	s.Clock.Advance(20 * time.Minute) // past midnight there, still 16:10 UTC
+	if got := mkcol("next-day"); got != http.StatusCreated {
+		t.Errorf("MKCOL after midnight in %s: status %d, want 201", zone, got)
 	}
 }
