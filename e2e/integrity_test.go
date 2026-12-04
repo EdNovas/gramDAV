@@ -200,6 +200,61 @@ func TestCheckWaitsOutAFloodWaitAndFilesStayReadableMeanwhile(t *testing.T) {
 	expectDamaged(t, s, map[string]map[string]string{"/gone.bin": {"LOST": "1"}})
 }
 
+func TestCheckThatCannotReadAChannelFailsAndMarksNothingLost(t *testing.T) {
+	s, alice, _ := startWithStorage(t)
+	putFile(t, s, alice, "a.bin", randomBytes(1, 1000))
+	s.Telegram.Intercept(func(_ context.Context, c fake.Call) error {
+		if c.Method == fake.MethodGetMessages {
+			return &telegram.RPCError{Code: 406, Type: "CHANNEL_PRIVATE"}
+		}
+		return nil
+	})
+
+	out, err := s.CLI(t, "check")
+
+	if err == nil {
+		t.Error("gramdav check succeeded although no Worker could read the channel")
+	}
+	if !strings.Contains(out, "1 not checked") {
+		t.Errorf("gramdav check printed %q, want it to tell 1 message not checked", out)
+	}
+	expectDamaged(t, s, nil)
+}
+
+func TestCheckRefusesToRunWhileAnotherCheckRuns(t *testing.T) {
+	s, alice, _ := startWithStorage(t)
+	putFile(t, s, alice, "a.bin", randomBytes(1, 1000))
+	started, release := make(chan struct{}), make(chan struct{})
+	var once atomic.Bool
+	s.Telegram.Intercept(func(ctx context.Context, c fake.Call) error {
+		if c.Method == fake.MethodGetMessages && once.CompareAndSwap(false, true) {
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	})
+	first := make(chan error, 1)
+	go func() {
+		_, err := s.CLI(t, "check")
+		first <- err
+	}()
+	<-started
+
+	_, err := s.CLI(t, "check")
+
+	close(release)
+	if err == nil || !strings.Contains(err.Error(), "already running") {
+		t.Errorf("a second gramdav check while one runs: err = %v, want one saying a check is already running", err)
+	}
+	if err := <-first; err != nil {
+		t.Errorf("the first gramdav check: %v", err)
+	}
+}
+
 func TestServeChecksAgainAndAgainAtTheConfiguredInterval(t *testing.T) {
 	s, alice, _ := startWithStorage(t, gramdavtest.WithConfig(func(c *config.Config) {
 		c.Integrity.Interval = config.Duration(300 * time.Millisecond)
