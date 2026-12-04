@@ -228,11 +228,7 @@ func (r *Reader) block(pos, end int64) ([]byte, error) {
 // encryption.ErrCorrupt: none of its bytes are returned.
 func (r *Reader) segment(i int, pos, end int64) ([]byte, error) {
 	f := r.f
-	sl := f.layout.Slices[i]
-	k := (pos - sl.Offset) / encryption.SegmentSize // the segment's number in the slice
-	segOff := sl.Offset + k*encryption.SegmentSize  // its file offset
-	from := k * encryption.StoredSegmentSize        // its offset in the document
-	to := from + encryption.StoredSize(min(encryption.SegmentSize, sl.Offset+sl.Size-segOff))
+	segOff, from, to := f.segmentAt(i, pos)
 	var stored []byte
 	for b := from / telegram.MaxGetFileLimit * telegram.MaxGetFileLimit; b < to; b += telegram.MaxGetFileLimit {
 		data, err := r.stored(blockKey{i, b})
@@ -262,19 +258,28 @@ func (f *File) storedSize(i int) int64 {
 	return f.layout.Slices[i].Size
 }
 
+// segmentAt returns the file offset of the encryption segment that holds
+// file offset pos in slice i, and where the segment is in the slice's
+// document: from its first stored byte up to, not including, to.
+func (f *File) segmentAt(i int, pos int64) (segOff, from, to int64) {
+	sl := f.layout.Slices[i]
+	k := (pos - sl.Offset) / encryption.SegmentSize // the segment's number in the slice
+	segOff = sl.Offset + k*encryption.SegmentSize
+	from = k * encryption.StoredSegmentSize
+	return segOff, from, from + encryption.StoredSize(min(encryption.SegmentSize, sl.Offset+sl.Size-segOff))
+}
+
 // storedAt returns the slice holding file offset pos, and the offsets in its
 // document of the first and last stored byte that reading pos needs: pos
 // itself, or the encryption segment holding it.
 func (f *File) storedAt(pos int64) (i int, first, last int64) {
 	i = f.sliceAt(pos)
-	sl := f.layout.Slices[i]
 	if f.key == nil {
-		return i, pos - sl.Offset, pos - sl.Offset
+		off := pos - f.layout.Slices[i].Offset
+		return i, off, off
 	}
-	k := (pos - sl.Offset) / encryption.SegmentSize
-	segOff := sl.Offset + k*encryption.SegmentSize
-	first = k * encryption.StoredSegmentSize
-	return i, first, first + encryption.StoredSize(min(encryption.SegmentSize, sl.Offset+sl.Size-segOff)) - 1
+	_, first, to := f.segmentAt(i, pos)
+	return i, first, to - 1
 }
 
 // blockAt is the first block reading from pos needs.
