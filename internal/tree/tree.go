@@ -295,6 +295,20 @@ func (s *Store) Move(ctx context.Context, src, dst Path, overwrite bool) (replac
 	return replaced, err
 }
 
+// Usage returns the total size of all files in the tree.
+//
+// It sums over every file. That is one sequential scan, fast enough for the
+// planned million files when only quota requests ask for it; keep a running
+// total instead if it ever shows up as slow.
+func (s *Store) Usage(ctx context.Context) (int64, error) {
+	var used int64
+	err := s.pool.QueryRow(ctx, "SELECT coalesce(sum(size), 0)::bigint FROM nodes WHERE NOT is_dir").Scan(&used)
+	if err != nil {
+		return 0, fmt.Errorf("compute usage: %w", err)
+	}
+	return used, nil
+}
+
 // Delete deletes p and, if it is a directory, everything in it, in one
 // statement.
 func (s *Store) Delete(ctx context.Context, p Path) error {

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"gramdav/internal/config"
 	"gramdav/internal/gramdavtest"
 	"gramdav/internal/testenv"
 )
@@ -133,6 +134,26 @@ func TestPurgeRemovesDirectoryAndEverythingInIt(t *testing.T) {
 	rc.MustRun(t, "purge", "alice:old")
 
 	assertPaths(t, lsjson(t, rc, "alice:", "-R"), "keep.txt")
+}
+
+func TestAboutReportsConfiguredQuota(t *testing.T) {
+	s := gramdavtest.Start(t, gramdavtest.WithConfig(func(c *config.Config) {
+		c.WebDAV.Quota = 3 << 40 // 3 TiB
+	}))
+	alice := s.AddCredential(t, "alice", false)
+	rc := s.Rclone(t, alice)
+	rc.MustRun(t, "touch", "alice:dir/empty.txt")
+
+	out := rc.MustRun(t, "about", "--json", "alice:")
+
+	var about struct{ Total, Used, Free int64 }
+	if err := json.Unmarshal([]byte(out), &about); err != nil {
+		t.Fatalf("parse about output %q: %v", out, err)
+	}
+	// Every file is empty until file content arrives (ticket 03).
+	if about.Total != 3<<40 || about.Used != 0 || about.Free != 3<<40 {
+		t.Errorf("about = %+v, want total = free = 3 TiB, used = 0", about)
+	}
 }
 
 func TestTouchExistingFileChangesItsModTime(t *testing.T) {

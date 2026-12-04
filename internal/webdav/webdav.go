@@ -189,16 +189,27 @@ func (h *Handler) propfind(q *request) {
 		h.fail(q, err)
 		return
 	}
+	qt := &quota{total: h.Quota, usage: func() (int64, error) { return h.Tree.Usage(q.r.Context()) }}
 	ms := newMultistatus()
-	add := func(p tree.Path, n tree.Node) {
-		found, missing := nodeProps(n, names)
+	add := func(p tree.Path, n tree.Node) error {
+		found, missing, err := nodeProps(n, names, qt)
+		if err != nil {
+			return err
+		}
 		ms.response(href(q.path.user, p, n.IsDir),
 			propstat{status: http.StatusOK, props: found},
 			propstat{status: http.StatusNotFound, props: missing})
+		return nil
 	}
-	add(q.path.path, node)
+	if err := add(q.path.path, node); err != nil {
+		h.fail(q, err)
+		return
+	}
 	for _, c := range children {
-		add(append(q.path.path[:len(q.path.path):len(q.path.path)], c.Name), c)
+		if err := add(append(q.path.path[:len(q.path.path):len(q.path.path)], c.Name), c); err != nil {
+			h.fail(q, err)
+			return
+		}
 	}
 	ms.send(q.w)
 }

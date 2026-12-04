@@ -18,13 +18,16 @@ const (
 )
 
 var (
-	propResourceType  = xml.Name{Space: nsDAV, Local: "resourcetype"}
-	propLastModified  = xml.Name{Space: nsDAV, Local: "getlastmodified"}
-	propContentLength = xml.Name{Space: nsDAV, Local: "getcontentlength"}
-	propChecksums     = xml.Name{Space: nsOC, Local: "checksums"}
+	propResourceType   = xml.Name{Space: nsDAV, Local: "resourcetype"}
+	propLastModified   = xml.Name{Space: nsDAV, Local: "getlastmodified"}
+	propContentLength  = xml.Name{Space: nsDAV, Local: "getcontentlength"}
+	propChecksums      = xml.Name{Space: nsOC, Local: "checksums"}
+	propQuotaUsed      = xml.Name{Space: nsDAV, Local: "quota-used-bytes"}
+	propQuotaAvailable = xml.Name{Space: nsDAV, Local: "quota-available-bytes"}
 )
 
 // allProps are the properties returned for <allprop/> or an empty body.
+// RFC 4331 keeps the quota properties out of allprop.
 var allProps = []xml.Name{propResourceType, propLastModified, propContentLength}
 
 // emptySHA1 is the SHA-1 of no bytes: the checksum of every empty file.
@@ -162,21 +165,36 @@ func writeElement(b *bytes.Buffer, name xml.Name, inner string) {
 	fmt.Fprintf(b, "<%s>%s</%s>", open, inner, close)
 }
 
-func escapeText(s string) string {
-	var b bytes.Buffer
-	xml.EscapeText(&b, []byte(s))
-	return b.String()
+// quota computes the quota properties at most once per request, and only if
+// they are asked for.
+type quota struct {
+	total int64
+	usage func() (int64, error)
+	done  bool
+	used  int64
+	err   error
+}
+
+func (q *quota) get() (used, available int64, err error) {
+	if !q.done {
+		q.used, q.err = q.usage()
+		q.done = true
+	}
+	return q.used, max(q.total-q.used, 0), q.err
 }
 
 // nodeProps splits the requested properties of n into found (200) and not
 // found (404). names nil means allprop.
-func nodeProps(n tree.Node, names []xml.Name) (found, missing []prop) {
+func nodeProps(n tree.Node, names []xml.Name, q *quota) (found, missing []prop, err error) {
 	explicit := names != nil
 	if !explicit {
 		names = allProps
 	}
 	for _, name := range names {
-		inner, ok := nodeProp(n, name)
+		inner, ok, err := nodeProp(n, name, q)
+		if err != nil {
+			return nil, nil, err
+		}
 		switch {
 		case ok:
 			found = append(found, prop{name: name, inner: inner})
@@ -184,29 +202,42 @@ func nodeProps(n tree.Node, names []xml.Name) (found, missing []prop) {
 			missing = append(missing, prop{name: name})
 		}
 	}
-	return found, missing
+	return found, missing, nil
 }
 
-func nodeProp(n tree.Node, name xml.Name) (inner string, ok bool) {
+func nodeProp(n tree.Node, name xml.Name, q *quota) (inner string, ok bool, err error) {
 	switch name {
 	case propResourceType:
 		if n.IsDir {
-			return "<d:collection/>", true
+			return "<d:collection/>", true, nil
 		}
-		return "", true
+		return "", true, nil
 	case propLastModified:
-		return n.ModTime.UTC().Format(http.TimeFormat), true
+		return n.ModTime.UTC().Format(http.TimeFormat), true, nil
 	case propContentLength:
 		if n.IsDir {
-			return "", false
+			return "", false, nil
 		}
-		return strconv.FormatInt(n.Size, 10), true
+		return strconv.FormatInt(n.Size, 10), true, nil
 	case propChecksums:
 		sum, ok := sha1Of(n)
 		if !ok {
-			return "", false
+			return "", false, nil
 		}
-		return "<oc:checksum>SHA1:" + sum + "</oc:checksum>", true
+		return "<oc:checksum>SHA1:" + sum + "</oc:checksum>", true, nil
+	case propQuotaUsed, propQuotaAvailable:
+		// RFC 4331 defines them on collections only.
+		if !n.IsDir {
+			return "", false, nil
+		}
+		used, available, err := q.get()
+		if err != nil {
+			return "", false, err
+		}
+		if name == propQuotaUsed {
+			return strconv.FormatInt(used, 10), true, nil
+		}
+		return strconv.FormatInt(available, 10), true, nil
 	}
-	return "", false
+	return "", false, nil
 }
