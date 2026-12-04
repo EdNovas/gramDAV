@@ -55,7 +55,7 @@ Commands:
                                or at PATH; refuses to replace a file unless
                                -overwrite is given
   backup                       back the database up with pg_dump into [backup] dir,
-                               then delete backups older than [backup] retention
+                               then delete backups older than [backup] keep
   check                        check now that every slice message is still in its
                                storage channel; a running serve does it (serve also
                                does this periodically)

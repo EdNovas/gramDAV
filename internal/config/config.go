@@ -104,9 +104,9 @@ type Backup struct {
 	Dir string `toml:"dir"`
 	// Interval is how often serve backs up.
 	Interval Duration `toml:"interval"`
-	// Retention is how long backups are kept; older ones are deleted after
-	// each successful backup.
-	Retention Duration `toml:"retention"`
+	// Keep is how long backups are kept; older ones are deleted after each
+	// successful backup.
+	Keep Duration `toml:"keep"`
 	// PgDump is the pg_dump program, a path or a name looked up in PATH.
 	// Its major version must not be older than the database server's.
 	PgDump string `toml:"pg_dump"`
@@ -261,7 +261,7 @@ func Default() Config {
 		Backup: Backup{
 			Enabled:   true,
 			Interval:  Duration(6 * time.Hour),
-			Retention: Duration(14 * 24 * time.Hour),
+			Keep:      Duration(14 * 24 * time.Hour),
 			PgDump:    "pg_dump",
 		},
 		// Spec: check every slice message once a month.
@@ -351,8 +351,8 @@ func (c Config) validate() error {
 	if c.Backup.Interval <= 0 {
 		errs = append(errs, errors.New("backup.interval must be positive"))
 	}
-	if c.Backup.Retention <= 0 {
-		errs = append(errs, errors.New("backup.retention must be positive"))
+	if c.Backup.Keep <= 0 {
+		errs = append(errs, errors.New("backup.keep must be positive"))
 	}
 	if c.Backup.PgDump == "" {
 		errs = append(errs, errors.New("backup.pg_dump must not be empty"))

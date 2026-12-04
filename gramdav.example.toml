@@ -67,7 +67,7 @@ enabled = true
 dir = "/mnt/backup-disk/gramdav"
 interval = "6h"
 # Backups older than this are deleted after each successful backup.
-retention = "14d"
+keep = "14d"
 # The pg_dump program, a path or a name looked up in PATH. Its major version
 # must be at least the database server's (pg_dump refuses newer servers).
 pg_dump = "pg_dump"

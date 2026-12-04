@@ -39,7 +39,7 @@ type Result struct {
 }
 
 // Run makes one backup of the database at databaseURL into cfg.Dir and then
-// deletes the backups older than cfg.Retention, and what interrupted backups
+// deletes the backups older than cfg.Keep, and what interrupted backups
 // that old left behind. A failed backup deletes nothing. When deleting fails,
 // Run returns the backup it made together with the error.
 func Run(ctx context.Context, databaseURL string, cfg config.Backup) (Result, error) {
@@ -47,7 +47,7 @@ func Run(ctx context.Context, databaseURL string, cfg config.Backup) (Result, er
 	if err != nil {
 		return res, err
 	}
-	res.Deleted, err = prune(cfg.Dir, res.Started.Add(-time.Duration(cfg.Retention)))
+	res.Deleted, err = prune(cfg.Dir, res.Started.Add(-time.Duration(cfg.Keep)))
 	return res, err
 }
 

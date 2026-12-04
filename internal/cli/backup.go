@@ -19,7 +19,7 @@ func (c command) backup(ctx context.Context, args []string) error {
 		fmt.Fprintf(c.stdout, "wrote backup %s (%s)\n", res.File, config.Size(res.Size))
 	}
 	for _, p := range res.Deleted {
-		fmt.Fprintf(c.stdout, "deleted backup %s, older than %s\n", p, cfg.Backup.Retention)
+		fmt.Fprintf(c.stdout, "deleted backup %s, older than %s\n", p, cfg.Backup.Keep)
 	}
 	return err
 }

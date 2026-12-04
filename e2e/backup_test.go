@@ -112,7 +112,7 @@ func plantBackup(t *testing.T, dir, from string, at time.Time) string {
 	return name
 }
 
-func TestBackupDeletesBackupsOlderThanTheRetentionPeriodAndNothingElse(t *testing.T) {
+func TestBackupDeletesBackupsOlderThanItKeepsThemAndNothingElse(t *testing.T) {
 	backups := t.TempDir()
 	s := gramdavtest.Start(t)
 	if _, err := runBackup(t, s, backups, testenv.PgTool(t, "pg_dump")); err != nil {

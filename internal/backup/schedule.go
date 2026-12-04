@@ -130,7 +130,7 @@ func (s *Scheduler) backup(ctx context.Context) {
 	if res.File != "" {
 		s.log.Info("metadata backup written", "file", res.File, "bytes", res.Size, "next", next)
 		for _, p := range res.Deleted {
-			s.log.Info("deleted old metadata backup", "file", p, "retention", s.cfg.Retention.String())
+			s.log.Info("deleted old metadata backup", "file", p, "keep", s.cfg.Keep.String())
 		}
 	}
 	if err != nil {

@@ -30,8 +30,8 @@ func TestExampleConfigLoads(t *testing.T) {
 	if got := cfg.SliceSize("premium-worker"); got != 3000<<20 {
 		t.Errorf("premium-worker slice size = %v, want 3000 MiB", got)
 	}
-	if !cfg.Backup.Enabled || cfg.Backup.Dir == "" || cfg.Backup.Retention != config.Duration(14*24*time.Hour) {
-		t.Errorf("backup = %+v, want backups on, the example's directory and 14-day retention", cfg.Backup)
+	if !cfg.Backup.Enabled || cfg.Backup.Dir == "" || cfg.Backup.Keep != config.Duration(14*24*time.Hour) {
+		t.Errorf("backup = %+v, want backups on, the example's directory and backups kept 14 days", cfg.Backup)
 	}
 }
 
@@ -188,16 +188,16 @@ func TestBackupsDefaultToEverySixHoursKeptFourteenDays(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := cfg.Backup
-	if !b.Enabled || time.Duration(b.Interval) != 6*time.Hour || time.Duration(b.Retention) != 14*24*time.Hour || b.PgDump != "pg_dump" || b.Dir != "" {
+	if !b.Enabled || time.Duration(b.Interval) != 6*time.Hour || time.Duration(b.Keep) != 14*24*time.Hour || b.PgDump != "pg_dump" || b.Dir != "" {
 		t.Errorf("backup defaults %+v; want on, every 6h, kept 14 days, pg_dump from PATH, no directory", b)
 	}
 
-	cfg, err = load(t, base+"[webdav]\nquota = \"1 TiB\"\n[backup]\ndir = \"backups\"\ninterval = \"90m\"\nretention = \"1d12h\"\npg_dump = \"/usr/lib/postgresql/17/bin/pg_dump\"\n")
+	cfg, err = load(t, base+"[webdav]\nquota = \"1 TiB\"\n[backup]\ndir = \"backups\"\ninterval = \"90m\"\nkeep = \"1d12h\"\npg_dump = \"/usr/lib/postgresql/17/bin/pg_dump\"\n")
 	if err != nil {
 		t.Fatal(err)
 	}
 	b = cfg.Backup
-	if time.Duration(b.Interval) != 90*time.Minute || time.Duration(b.Retention) != 36*time.Hour || b.PgDump != "/usr/lib/postgresql/17/bin/pg_dump" {
+	if time.Duration(b.Interval) != 90*time.Minute || time.Duration(b.Keep) != 36*time.Hour || b.PgDump != "/usr/lib/postgresql/17/bin/pg_dump" {
 		t.Errorf("backup %+v; want every 90m, kept 36h, the given pg_dump", b)
 	}
 	if !filepath.IsAbs(b.Dir) || filepath.Base(b.Dir) != "backups" {
@@ -212,7 +212,7 @@ func TestBackupsDefaultToEverySixHoursKeptFourteenDays(t *testing.T) {
 		t.Error("[backup] enabled = false left backups on")
 	}
 
-	for _, bad := range []string{`interval = "0s"`, `retention = "-1d"`, `retention = "two weeks"`, `interval = "6"`, `pg_dump = ""`} {
+	for _, bad := range []string{`interval = "0s"`, `keep = "-1d"`, `keep = "two weeks"`, `interval = "6"`, `pg_dump = ""`} {
 		if _, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n[backup]\n"+bad+"\n"); err == nil {
 			t.Errorf("[backup] %s was accepted", bad)
 		}
