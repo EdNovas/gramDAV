@@ -14,11 +14,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"gramdav/internal/backup"
 	"gramdav/internal/config"
 	"gramdav/internal/content"
 	"gramdav/internal/credential"
@@ -99,7 +101,7 @@ type Server struct {
 	workers *worker.Manager
 	content *content.Store
 	stop    context.CancelFunc
-	done    chan struct{}
+	bg      *sync.WaitGroup // background loops, stopped by stop
 }
 
 // Open loads the master key, connects to the database, applies pending
@@ -136,11 +138,10 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		refresh = DefaultWorkerRefresh
 	}
 	runCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		workers.Run(runCtx, refresh)
-	}()
+	var bg sync.WaitGroup
+	bg.Go(func() { workers.Run(runCtx, refresh) })
+	backups := backup.NewScheduler(cfg.Database.URL, cfg.Backup, log)
+	bg.Go(func() { backups.Run(runCtx) })
 
 	files := tree.NewStore(pool)
 	contents := content.New(content.Options{
@@ -183,8 +184,9 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 				fmt.Fprintf(w, "worker %s disabled since %s: %s\n", i.Name, i.DisabledAt.UTC().Format(time.RFC3339), i.DisabledReason)
 			}
 		}
+		fmt.Fprintln(w, backups.Status())
 	})
-	return &Server{pool: pool, log: log, handler: mux, workers: workers, content: contents, stop: stop, done: done}, nil
+	return &Server{pool: pool, log: log, handler: mux, workers: workers, content: contents, stop: stop, bg: &bg}, nil
 }
 
 // Handler returns the HTTP handler for the WebDAV and health endpoints.
@@ -220,7 +222,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 // database pool. Call it after Serve returns.
 func (s *Server) Close() {
 	s.stop()
-	<-s.done
+	s.bg.Wait()
 	s.content.Close()
 	s.workers.Close()
 	s.pool.Close()
