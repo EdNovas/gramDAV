@@ -274,6 +274,35 @@ func TestAChunkThatFindsTheSpoolFullGets503AfterWaitingAndRcloneSendsItAgain(t *
 	expectEmptySpool(t, s)
 }
 
+func TestDeletingAnUploadInProgressLeavesNoSpoolAndNoMessages(t *testing.T) {
+	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize))
+	var (
+		posts   atomic.Int64
+		release = make(chan struct{})
+	)
+	// The second slice's message is being posted when the upload is
+	// cancelled.
+	holdSendDocument(s, func() bool { return posts.Add(1) == 2 }, release)
+	data := randomBytes(8, 3*testSliceBytes)
+	expectStatus(t, s.Do(t, "MKCOL", uploadPath("alice", "up", ""), &alice, nil, ""), http.StatusCreated, "MKCOL")
+	expectStatus(t, s.Do(t, "PUT", uploadPath("alice", "up", chunk(0, len(data)-1)), &alice, nil, string(data)),
+		http.StatusCreated, "PUT")
+	eventually(t, "the second slice is being posted", func() bool { return posts.Load() >= 2 })
+
+	expectStatus(t, s.Do(t, "DELETE", uploadPath("alice", "up", ""), &alice, nil, ""), http.StatusNoContent, "DELETE")
+
+	close(release)
+	eventually(t, "every message of the upload is deleted", func() bool { return messageCount(s) == 0 })
+	expectEmptySpool(t, s)
+	expectStatus(t, s.Do(t, "PUT", uploadPath("alice", "up", chunk(len(data), len(data))), &alice, nil, "x"),
+		http.StatusConflict, "PUT into the cancelled upload")
+	expectStatus(t, moveUpload(t, s, alice, "up", "a.bin", nil), http.StatusConflict, "MOVE of the cancelled upload")
+	expectStatus(t, s.Do(t, "DELETE", uploadPath("alice", "up", ""), &alice, nil, ""), http.StatusNotFound, "DELETE again")
+	if exists(t, s, alice, "a.bin") {
+		t.Error("the cancelled upload created its file")
+	}
+}
+
 // uploadPath is the path of name in the upload directory dir of user.
 func uploadPath(user, dir, name string) string {
 	return "/dav/uploads/" + user + "/" + dir + "/" + name
