@@ -1,0 +1,57 @@
+# gramDAV and PostgreSQL with Docker Compose. docs/deploy.md tells how to
+# use it; in short, in this directory:
+#
+#   echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env
+#   # put the same password into [database] url in gramdav.toml, and the
+#   # Telegram API credentials into [telegram]
+#   sudo install -d -o 10001 -g 10001 -m 0700 state
+#   docker compose run --rm gramdav init
+#   docker compose up -d
+#
+# Services: gramdav (the image built from the repository's Dockerfile) and
+# db (PostgreSQL). Paths on the host, relative to this file:
+#   ./gramdav.toml  the config file, mounted read-only
+#   ./state         master key file and spool (owned by uid 10001, the
+#                   image's gramdav user). Keep an offline copy of
+#                   state/master.key.
+# and /mnt/backup-disk/gramdav, the metadata backup directory: put it on
+# another physical disk than the database volume (docker volume db-data).
+
+services:
+  gramdav:
+    build:
+      context: ../..
+      args:
+        PG_MAJOR: "17" # the major version of the db image below
+    image: gramdav:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      # Only on this machine: TLS belongs in a reverse proxy in front.
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./gramdav.toml:/etc/gramdav/gramdav.toml:ro
+      - ./state:/var/lib/gramdav
+      - /mnt/backup-disk/gramdav:/backups
+    # serve lets requests finish for up to 30 s after SIGTERM.
+    stop_grace_period: 90s
+
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: gramdav
+      POSTGRES_DB: gramdav
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "gramdav", "-d", "gramdav"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  db-data:

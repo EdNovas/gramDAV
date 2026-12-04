@@ -1,0 +1,36 @@
+# gramDAV config for deploy/docker/compose.yaml. Paths are those inside the
+# container; compose.yaml mounts them. Every other setting keeps its
+# default: gramdav.example.toml at the repository root explains them all,
+# and any of them can be added here.
+
+# On the ./state volume. Keep an offline copy of this file: without it,
+# encrypted files and Worker sessions cannot be read.
+master_key_file = "/var/lib/gramdav/master.key"
+
+[database]
+# The db service of compose.yaml. Replace PASSWORD with POSTGRES_PASSWORD
+# from .env.
+url = "postgres://gramdav:PASSWORD@db/gramdav?sslmode=disable"
+
+[http]
+# All addresses inside the container; compose.yaml publishes the port on
+# 127.0.0.1 only, for the reverse proxy that does TLS.
+listen = "0.0.0.0:8080"
+
+[webdav]
+quota = "10 TiB"
+
+[telegram]
+# From https://my.telegram.org, shared by every Worker.
+api_id = 12345
+api_hash = "0123456789abcdef0123456789abcdef"
+
+[backup]
+# Mounted from /mnt/backup-disk/gramdav on the host: another physical disk
+# than the database's volume. pg_dump is in the image.
+dir = "/backups"
+pg_dump = "pg_dump"
+
+[upload]
+# On the ./state volume: allow 2 x slice_size x rclone --transfers.
+spool_dir = "/var/lib/gramdav/spool"

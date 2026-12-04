@@ -1,0 +1,65 @@
+# gramDAV on bare Linux with systemd. docs/deploy.md tells how to install it:
+#
+#   install -m 0644 deploy/gramdav.service /etc/systemd/system/gramdav.service
+#   systemd-analyze verify /etc/systemd/system/gramdav.service
+#   systemctl daemon-reload && systemctl enable --now gramdav
+#
+# It runs the binary installed at /usr/local/bin/gramdav (the same one the
+# Docker image runs) as the system user gramdav, with the config file
+# /etc/gramdav/gramdav.toml (root:gramdav, 0640). The master key and the
+# spool live in /var/lib/gramdav, which systemd creates for that user.
+
+[Unit]
+Description=gramDAV: WebDAV server that stores file content in Telegram
+# serve connects to PostgreSQL and Telegram as soon as it starts. When the
+# database runs on this machine, start after it (a unit that does not exist
+# is ignored here).
+Wants=network-online.target
+After=network-online.target postgresql.service
+
+[Service]
+Type=exec
+User=gramdav
+Group=gramdav
+ExecStart=/usr/local/bin/gramdav serve -config /etc/gramdav/gramdav.toml
+Restart=on-failure
+RestartSec=10s
+# On SIGTERM serve lets requests finish for up to 30 s, then stops uploads
+# (rclone sends them again) and disconnects the Workers.
+TimeoutStopSec=90s
+LimitNOFILE=65536
+
+# /var/lib/gramdav: master key file and spool (master_key_file and
+# [upload] spool_dir in the config file).
+StateDirectory=gramdav
+StateDirectoryMode=0700
+UMask=0077
+
+# The rest of the file system is read-only for gramDAV, except the metadata
+# backup directory ([backup] dir, on another physical disk). Change this
+# path when your config says another. The "-" lets gramDAV start while that
+# disk is not mounted; backups then fail and /healthz and /metrics say so.
+ReadWritePaths=-/mnt/backup-disk/gramdav
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
