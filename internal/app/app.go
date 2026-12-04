@@ -28,6 +28,7 @@ import (
 	"gramdav/internal/integrity"
 	"gramdav/internal/masterkey"
 	"gramdav/internal/retention"
+	"gramdav/internal/schedule"
 	"gramdav/internal/telegram"
 	"gramdav/internal/telegram/gotd"
 	"gramdav/internal/tree"
@@ -57,6 +58,10 @@ type Options struct {
 	// PurgeInterval is how often serve purges content whose retention
 	// period is over; default DefaultPurgeInterval.
 	PurgeInterval time.Duration
+	// MaxInPlaceWait is the longest flood wait an upload waits out with the
+	// same Worker; on a longer one it switches Workers. Default
+	// schedule.DefaultMaxInPlaceWait.
+	MaxInPlaceWait time.Duration
 	// Middleware, if set, wraps the HTTP handler. Tests inject faults
 	// between client and server with it.
 	Middleware func(http.Handler) http.Handler
@@ -147,10 +152,11 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		return nil, err
 	}
 	files := tree.NewStore(pool)
+	sched := schedule.New(schedule.Options{Workers: workers.Workers, MaxInPlaceWait: opts.MaxInPlaceWait})
 	contents, err := content.New(ctx, content.Options{
 		Tree:               files,
 		Pool:               pool,
-		Workers:            workers.Workers,
+		Schedule:           sched,
 		MaxMessages:        cfg.Channels.MaxMessages,
 		Wait:               opts.ClientWait,
 		Key:                key,

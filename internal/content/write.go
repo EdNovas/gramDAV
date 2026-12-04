@@ -12,9 +12,9 @@ import (
 
 	"gramdav/internal/channel"
 	"gramdav/internal/encryption"
+	"gramdav/internal/schedule"
 	"gramdav/internal/telegram"
 	"gramdav/internal/tree"
-	"gramdav/internal/worker"
 )
 
 // PutOptions describe a plain PUT's body.
@@ -85,13 +85,18 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 	pr, pw := io.Pipe()
 	results := make(chan result)
 	abandoned := make(chan struct{})
+	// waits ends the upload's waits (for a Worker, out flood waits) once
+	// it is abandoned; nothing it sends is interrupted.
+	waits, stopWaiting := context.WithCancel(s.bg)
 	var why string // written before abandoned is closed
 	abandon := func(reason string) {
 		why = reason
 		close(abandoned)
+		stopWaiting()
 	}
 	s.wg.Go(func() {
-		l, err := s.upload(s.bg, id, ch, nc.key, pr, o.Size)
+		defer stopWaiting()
+		l, err := s.upload(waits, id, ch, nc.key, pr, o.Size)
 		pr.CloseWithError(err)
 		if err != nil {
 			abort(l, "its upload failed: "+err.Error())
@@ -181,15 +186,20 @@ func (b *limitedBody) Read(p []byte) (int, error) {
 }
 
 // upload cuts the file's bytes r into slices and uploads each to ch, as a
-// stream, with a Worker chosen per slice and that Worker's slice size. key
-// encrypts them unless it is nil; a slice then holds as many whole
-// encryption segments as fit in the slice size. size is r's length if
-// known, else -1. It records every slice posted as one of the upload id's.
-// The returned layout, which has no Format, FileKey or SHA1 yet, holds the
-// slices posted also on failure.
+// stream, with a Worker the scheduler picks per slice and that Worker's
+// slice size. key encrypts them unless it is nil; a slice then holds as
+// many whole encryption segments as fit in the slice size. size is r's
+// length if known, else -1. It records every slice posted as one of the
+// upload id's. The returned layout, which has no Format, FileKey or SHA1
+// yet, holds the slices posted also on failure.
 //
-// Chunked uploads send slices from the spool instead (upload.send).
-// TODO(06): the scheduler picks the Worker and handles flood waits.
+// ctx bounds the waits: for a free Worker (at most Options.Wait each) and
+// out flood waits in place. The slices are sent with the Store's
+// background context, which a client cannot interrupt halfway. A slice's
+// bytes are gone once sent: when its Worker must wait longer than in place
+// (schedule.ErrFlooded) or is lost, the upload fails, and the client sends
+// the file again (chunked uploads send slices again from the spool instead:
+// upload.send).
 func (s *Store) upload(ctx context.Context, id int64, ch channel.Channel, key *encryption.FileKey, r io.Reader, size int64) (l tree.Layout, err error) {
 	br := bufio.NewReader(r)
 	for {
@@ -198,19 +208,22 @@ func (s *Store) upload(ctx context.Context, id int64, ch channel.Channel, key *e
 		} else if err != nil {
 			return l, err
 		}
-		w, err := s.pickWorker(ch)
+		slot, err := s.o.Schedule.Upload(ctx, ch, schedule.UploadOptions{MaxWait: s.o.Wait})
 		if err != nil {
 			return l, err
 		}
+		w := slot.Worker
 		capacity := sliceCapacity(w.Limits().SliceSize, key)
 		if capacity <= 0 {
+			slot.Release()
 			return l, capacityError(w)
 		}
 		known := int64(-1)
 		if size >= 0 {
 			known = min(size-l.Size, capacity)
 		}
-		sl, err := s.uploadSlice(ctx, w, ch, key, l.Size, io.LimitReader(br, capacity), known)
+		sl, err := s.uploadSlice(slot, ch, key, l.Size, io.LimitReader(br, capacity), known)
+		slot.Release()
 		if sl.Locations != nil {
 			l.Slices = append(l.Slices, sl)
 			l.Size += sl.Size
@@ -234,13 +247,16 @@ func sliceCapacity(sliceSize int64, key *encryption.FileKey) int64 {
 }
 
 // uploadSlice uploads r, the file's bytes from offset on, as one slice to
-// ch, with w, as one document message, encrypted with key unless it is nil.
-// With a key, offset must be on a segment boundary, and r must hold whole
-// segments unless it ends the file. size is r's length if known, else -1.
-// If Telegram posted a message, the returned slice has its location, even
-// with an error.
-func (s *Store) uploadSlice(ctx context.Context, w *worker.Worker, ch channel.Channel, key *encryption.FileKey, offset int64, r io.Reader, size int64) (tree.Slice, error) {
-	tc, _ := ch.For(w.ID)
+// ch, with the slot's Worker, as one document message, encrypted with key
+// unless it is nil. With a key, offset must be on a segment boundary, and r
+// must hold whole segments unless it ends the file. size is r's length if
+// known, else -1. If Telegram posted a message, the returned slice has its
+// location, even with an error.
+//
+// It sends with the Store's background context: only the end of the Store
+// interrupts a slice halfway.
+func (s *Store) uploadSlice(slot *schedule.Slot, ch channel.Channel, key *encryption.FileKey, offset int64, r io.Reader, size int64) (tree.Slice, error) {
+	w := slot.Worker
 	plain := &countingReader{r: r}
 	var body io.Reader = plain
 	stored := size
@@ -254,9 +270,10 @@ func (s *Store) uploadSlice(ctx context.Context, w *worker.Worker, ch channel.Ch
 		}
 	}
 	cr := &countingReader{r: body}
-	msg, err := telegram.Upload(ctx, w.Client(), tc, cr, telegram.UploadOptions{
-		Size:     stored,
-		MaxParts: int(w.Limits().UploadLimit / telegram.PartSize),
+	msg, err := telegram.Upload(s.bg, slot.Client(), slot.Channel, cr, telegram.UploadOptions{
+		Size:        stored,
+		MaxParts:    int(w.Limits().UploadLimit / telegram.PartSize),
+		OnFloodWait: slot.OnFloodWait,
 	})
 	if err != nil {
 		return tree.Slice{}, err

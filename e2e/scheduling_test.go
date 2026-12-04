@@ -1,0 +1,171 @@
+package e2e
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"gramdav/internal/gramdavtest"
+	"gramdav/internal/telegram"
+	"gramdav/internal/telegram/fake"
+)
+
+// Scheduling (spec: 限速与调度): which Worker uploads each slice, daily
+// caps, and what flood waits and lost Workers do to uploads.
+
+// postings watches the slices Telegram is posting: each SendDocument takes
+// latency, and postings records how many each account had in flight at
+// once.
+type postings struct {
+	mu        sync.Mutex
+	now       map[string]int
+	peak      map[string]int // most in flight at once, per phone
+	peakTotal int            // most in flight at once, all accounts
+	total     int
+}
+
+func watchPostings(s *gramdavtest.Server, latency time.Duration) *postings {
+	p := &postings{now: map[string]int{}, peak: map[string]int{}}
+	s.Telegram.Intercept(func(ctx context.Context, c fake.Call) error {
+		if c.Method != fake.MethodSendDocument {
+			return nil
+		}
+		p.mu.Lock()
+		p.now[c.Phone]++
+		p.total++
+		p.peak[c.Phone] = max(p.peak[c.Phone], p.now[c.Phone])
+		sum := 0
+		for _, n := range p.now {
+			sum += n
+		}
+		p.peakTotal = max(p.peakTotal, sum)
+		p.mu.Unlock()
+		defer func() {
+			p.mu.Lock()
+			p.now[c.Phone]--
+			p.mu.Unlock()
+		}()
+		select {
+		case <-time.After(latency):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	return p
+}
+
+func TestEachWorkerUploadsOneSliceAtATimeSoConcurrentUploadsGoToDifferentWorkers(t *testing.T) {
+	s, _, rc := startWithStorage(t)
+	posts := watchPostings(s, 300*time.Millisecond)
+	files := map[string][]byte{}
+	for i := range 3 {
+		files[fmt.Sprintf("f%d.bin", i)] = randomBytes(uint64(i), 100<<10)
+	}
+	local := writeLocal(t, files)
+
+	rc.MustRun(t, "copy", local, "alice:dir", "--transfers", "3")
+
+	rc.MustRun(t, "check", "--download", local, "alice:dir")
+	posts.mu.Lock()
+	defer posts.mu.Unlock()
+	for _, w := range []string{"w1", "w2"} {
+		if got := posts.peak[s.Phone(w)]; got != 1 {
+			t.Errorf("Worker %s posted up to %d slices at once, want 1", w, got)
+		}
+	}
+	if posts.peakTotal != 2 {
+		t.Errorf("up to %d slices were posted at once, want 2: one by each Worker", posts.peakTotal)
+	}
+}
+
+// call is a Telegram call an account made.
+type call struct {
+	phone, method string
+	at            time.Time
+}
+
+// callLog records every call to the fake Telegram.
+type callLog struct {
+	mu    sync.Mutex
+	calls []call
+}
+
+// logCalls records every call; flood, if not nil, is asked before each
+// call whether to answer it with an error instead.
+func logCalls(s *gramdavtest.Server, flood func(fake.Call) error) *callLog {
+	l := &callLog{}
+	s.Telegram.Intercept(func(_ context.Context, c fake.Call) error {
+		l.mu.Lock()
+		l.calls = append(l.calls, call{c.Phone, c.Method, time.Now()})
+		l.mu.Unlock()
+		if flood != nil {
+			return flood(c)
+		}
+		return nil
+	})
+	return l
+}
+
+// by returns the calls phone made from from on.
+func (l *callLog) by(phone string, from time.Time) []call {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var cs []call
+	for _, c := range l.calls {
+		if c.phone == phone && !c.at.Before(from) {
+			cs = append(cs, c)
+		}
+	}
+	return cs
+}
+
+// floodOnce answers the nth upload call (SaveFilePart or SendDocument) with
+// flood, and records which account got it and when.
+type floodOnce struct {
+	n     int64
+	flood error
+	calls atomic.Int64
+	phone atomic.Value // string
+	at    atomic.Value // time.Time
+}
+
+func (f *floodOnce) intercept(c fake.Call) error {
+	if c.Method != fake.MethodSaveFilePart && c.Method != fake.MethodSendDocument {
+		return nil
+	}
+	if f.calls.Add(1) != f.n {
+		return nil
+	}
+	f.phone.Store(c.Phone)
+	f.at.Store(time.Now())
+	return f.flood
+}
+
+func TestAnUploadWaitsOutAShortFloodWaitWithTheSameWorkerWhichMakesNoRequestsMeanwhile(t *testing.T) {
+	// Spec: a flood wait of up to 4 minutes is waited out in place; this
+	// test runs at 1/120 of that (a 2-minute wait in 1 second).
+	const inPlace, wait = 2 * time.Second, time.Second
+	s, _, rc := startWithStorage(t, withSliceSize(testSliceSize), gramdavtest.WithMaxInPlaceWait(inPlace))
+	flood := &floodOnce{n: 20, flood: &telegram.FloodWaitError{Duration: wait}}
+	calls := logCalls(s, flood.intercept)
+	local := writeLocal(t, map[string][]byte{"big.bin": randomBytes(1, chunkedSize)})
+
+	rc.MustRun(t, "copy", local, "alice:media")
+
+	rc.MustRun(t, "check", "--download", local, "alice:media")
+	if got, want := messageCount(s), slicesOf(chunkedSize); got != want {
+		t.Errorf("storage channels hold %d messages, want one per slice: %d", got, want)
+	}
+	phone, at := flood.phone.Load().(string), flood.at.Load().(time.Time)
+	after := calls.by(phone, at)
+	if len(after) < 2 {
+		t.Fatalf("the flooded Worker made %d calls after the flood wait began, want it to go on uploading", len(after)-1)
+	}
+	if next := after[1]; next.at.Sub(at) < wait {
+		t.Errorf("the flooded Worker called %s %v after the flood wait began, before the %v were over", next.method, next.at.Sub(at), wait)
+	}
+}

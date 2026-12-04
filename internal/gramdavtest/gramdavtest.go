@@ -69,6 +69,7 @@ type options struct {
 	workerRefresh time.Duration
 	clientWait    time.Duration
 	purgeInterval time.Duration
+	inPlace       time.Duration
 	middleware    func(http.Handler) http.Handler
 	workers       []string
 }
@@ -105,6 +106,13 @@ func WithWorkers(names ...string) Option {
 // period is over every d (hourly in production).
 func WithPurgeInterval(d time.Duration) Option {
 	return func(o *options) { o.purgeInterval = d }
+}
+
+// WithMaxInPlaceWait shortens the longest flood wait an upload waits out
+// with the same Worker (4 minutes in production); longer ones make it
+// switch Workers.
+func WithMaxInPlaceWait(d time.Duration) Option {
+	return func(o *options) { o.inPlace = d }
 }
 
 // WithMiddleware wraps the server's HTTP handler with mw, which sees every
@@ -172,14 +180,15 @@ func Start(t testing.TB, opts ...Option) *Server {
 	}
 
 	s.app = app.Options{
-		Logger:        s.logger,
-		QueryTracer:   &s.statements,
-		Telegram:      s.Telegram,
-		WorkerRefresh: o.workerRefresh,
-		ClientWait:    o.clientWait,
-		Now:           s.Clock.Now,
-		PurgeInterval: o.purgeInterval,
-		Middleware:    o.middleware,
+		Logger:         s.logger,
+		QueryTracer:    &s.statements,
+		Telegram:       s.Telegram,
+		WorkerRefresh:  o.workerRefresh,
+		ClientWait:     o.clientWait,
+		Now:            s.Clock.Now,
+		PurgeInterval:  o.purgeInterval,
+		MaxInPlaceWait: o.inPlace,
+		Middleware:     o.middleware,
 	}
 	t.Cleanup(func() {
 		if s.stop != nil {

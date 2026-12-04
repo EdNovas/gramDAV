@@ -46,6 +46,7 @@ import (
 	"gramdav/internal/channel"
 	"gramdav/internal/encryption"
 	"gramdav/internal/masterkey"
+	"gramdav/internal/schedule"
 	"gramdav/internal/tree"
 	"gramdav/internal/worker"
 )
@@ -57,8 +58,8 @@ const DefaultWait = 4 * time.Minute
 type Options struct {
 	Tree *tree.Store
 	Pool *pgxpool.Pool
-	// Workers returns the Workers that can be used now (worker.Manager.Workers).
-	Workers func() []*worker.Worker
+	// Schedule picks the Worker of every transfer.
+	Schedule *schedule.Scheduler
 	// MaxMessages is config channels.max_messages.
 	MaxMessages int64
 	// Wait is how long a request waits for Telegram before it answers:
@@ -102,7 +103,7 @@ type Store struct {
 // Errors returned by Store methods, besides tree errors.
 var (
 	// ErrNoWorker means no Worker is connected that could do the transfer.
-	ErrNoWorker = errors.New("no Worker is connected that could transfer the content")
+	ErrNoWorker = schedule.ErrNoWorker
 	// ErrSliceLost means a slice's message no longer exists or holds no
 	// document.
 	ErrSliceLost = errors.New("a slice of the file is lost from its storage channel")
@@ -148,7 +149,7 @@ func (s *Store) Close() {
 // TODO(06): scheduling replaces this.
 func (s *Store) pickWorker(c channel.Channel) (*worker.Worker, error) {
 	var members []*worker.Worker
-	for _, w := range s.o.Workers() {
+	for _, w := range s.o.Schedule.Workers() {
 		if _, ok := c.For(w.ID); ok {
 			members = append(members, w)
 		}
@@ -174,7 +175,7 @@ func (s *Store) usable(workers []*worker.Worker) func(channel.Channel) bool {
 // place picks the storage channel for a new file and the format and file
 // key to write it with.
 func (s *Store) place(ctx context.Context) (channel.Channel, newContent, error) {
-	workers := s.o.Workers()
+	workers := s.o.Schedule.Workers()
 	if len(workers) == 0 {
 		return channel.Channel{}, newContent{}, ErrNoWorker
 	}

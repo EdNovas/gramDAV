@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"gramdav/internal/channel"
+	"gramdav/internal/schedule"
+	"gramdav/internal/telegram"
 	"gramdav/internal/tree"
 	"gramdav/internal/worker"
 )
@@ -82,12 +84,13 @@ type upload struct {
 	id  int64
 	key uploadKey
 	ch  channel.Channel
-	// w uploads every slice. TODO(06): the scheduler picks a Worker per
-	// slice (send); everything else stays as is.
-	w        *worker.Worker
-	content  newContent
-	capacity int64 // file bytes per spooled slice
-	dir      string
+	// waits ends when the upload does: it bounds the uploader's waits for
+	// a Worker and out flood waits, never a slice being sent.
+	waits       context.Context
+	stopWaiting context.CancelFunc
+	content     newContent
+	capacity    int64 // file bytes per spooled slice
+	dir         string
 
 	// writing holds a token while a request appends to the upload or
 	// finishes it, so that one does at a time.
@@ -113,8 +116,10 @@ type upload struct {
 
 // BeginUpload starts the upload name of credential (MKCOL
 // /dav/uploads/<credential>/<name>/). It places the file in a storage
-// channel and picks the Worker that uploads it. An upload by that name that
-// failed is replaced; a committed one is forgotten.
+// channel. The spool cuts it into slices of the largest slice size among
+// the channel's Workers; each slice goes to whichever Worker the scheduler
+// picks, and one with smaller slices cuts it smaller (send). An upload by
+// that name that failed is replaced; a committed one is forgotten.
 func (s *Store) BeginUpload(ctx context.Context, credential, name string) error {
 	key := uploadKey{credential, name}
 	s.uploadsMu.Lock()
@@ -129,13 +134,14 @@ func (s *Store) BeginUpload(ctx context.Context, credential, name string) error 
 	if err != nil {
 		return err
 	}
-	w, err := s.pickWorker(ch)
-	if err != nil {
-		return err
+	var capacity int64
+	for _, w := range s.o.Schedule.Workers() {
+		if _, ok := ch.For(w.ID); ok {
+			capacity = max(capacity, sliceCapacity(w.Limits().SliceSize, nc.key))
+		}
 	}
-	capacity := sliceCapacity(w.Limits().SliceSize, nc.key)
 	if capacity <= 0 {
-		return capacityError(w)
+		return ErrNoWorker
 	}
 	id, err := s.insertUpload(ctx, key)
 	if err != nil {
@@ -146,8 +152,9 @@ func (s *Store) BeginUpload(ctx context.Context, credential, name string) error 
 		s.dropRecord(id)
 		return fmt.Errorf("create the upload's spool directory: %w", err)
 	}
+	waits, stopWaiting := context.WithCancel(s.bg)
 	u := &upload{
-		s: s, id: id, key: key, ch: ch, w: w, content: nc, capacity: capacity, dir: dir,
+		s: s, id: id, key: key, ch: ch, waits: waits, stopWaiting: stopWaiting, content: nc, capacity: capacity, dir: dir,
 		writing: make(chan struct{}, 1), changed: make(chan struct{}), sum: sha1.New(), lastUse: s.o.Now(),
 	}
 	s.uploads[key] = u
@@ -338,11 +345,18 @@ func (u *upload) end(why error) bool {
 	if u.committed {
 		return false
 	}
+	u.fail(why)
+	return true
+}
+
+// fail ends the upload with why, unless it has ended already. Call it with
+// u.mu held.
+func (u *upload) fail(why error) {
 	if u.err == nil {
 		u.err = why
+		u.stopWaiting()
 		u.broadcast()
 	}
-	return true
 }
 
 // handOver gives the uploader the slice being received once it is full, or
@@ -454,8 +468,7 @@ func (u *upload) finish(ctx context.Context, dst tree.Path, sum []byte) error {
 		return err
 	}
 	if got := u.sum.Sum(nil); sum != nil && !bytes.Equal(got, sum) {
-		u.err = fmt.Errorf("%w: the client sent SHA-1 %x, the upload has %x", ErrChecksumMismatch, sum, got)
-		u.broadcast()
+		u.fail(fmt.Errorf("%w: the client sent SHA-1 %x, the upload has %x", ErrChecksumMismatch, sum, got))
 		return u.err
 	}
 	if u.finishing {
@@ -516,6 +529,7 @@ func (u *upload) commit(ctx context.Context, dst tree.Path, mtime time.Time) (cr
 // until the upload is committed or ends otherwise, and then discards what
 // an upload that did not become a file left.
 func (u *upload) run() {
+	defer u.stopWaiting()
 	for {
 		sl, ok := u.next()
 		if !ok {
@@ -530,7 +544,7 @@ func (u *upload) run() {
 		u.mu.Lock()
 		u.slices = append(u.slices, posted...)
 		if err != nil && u.err == nil {
-			u.err = fmt.Errorf("%w: %v", ErrUploadFailed, err)
+			u.fail(fmt.Errorf("%w: %v", ErrUploadFailed, err))
 			u.s.o.Log.Warn("chunked upload failed", "upload", u.key.name, "credential", u.key.credential, "err", err)
 		}
 		if err == nil {
@@ -562,8 +576,8 @@ func (u *upload) next() (*spooled, bool) {
 		case <-u.s.bg.Done():
 		}
 		u.mu.Lock()
-		if u.s.bg.Err() != nil && u.err == nil && !u.committed {
-			u.err = ErrShuttingDown
+		if u.s.bg.Err() != nil && !u.committed {
+			u.fail(ErrShuttingDown)
 		}
 	}
 	if u.err != nil || u.committed {
@@ -576,38 +590,73 @@ func (u *upload) next() (*spooled, bool) {
 // database as soon as Telegram has posted it. It returns the slices posted,
 // also on error.
 //
-// It cuts sl into slices of the Worker's slice size. Today that is always
-// one slice, as the spool cuts slices of the same Worker's size; ticket 06
-// may hand sl to a Worker whose slices are smaller (sl then becomes several
-// slices, every one starting on a segment boundary) or flood-waiting (only
-// the slice that failed is sent again, from the spool).
+// Each piece of sl goes to a Worker the scheduler picks, as one slice of
+// that Worker's slice size: a Worker whose slices are smaller than the
+// spool's cuts sl into several, each starting on an encryption segment
+// boundary (ADR-0006). When a piece's Worker must wait longer than in place
+// (schedule.ErrFlooded) or is lost, the piece goes again, from the spool, to
+// another Worker; the bytes are the same, encrypted the same.
 func (u *upload) send(sl *spooled) ([]tree.Slice, error) {
 	f, err := os.Open(sl.path)
 	if err != nil {
 		return nil, fmt.Errorf("open spool file: %w", err)
 	}
 	defer f.Close()
-	var posted []tree.Slice
+	var (
+		posted []tree.Slice
+		lost   []*worker.Worker
+	)
 	for pos := int64(0); pos < sl.size; {
-		w := u.w
+		slot, err := u.s.o.Schedule.Upload(u.waits, u.ch, schedule.UploadOptions{Skip: lost})
+		if err != nil {
+			if u.waits.Err() != nil {
+				err = u.ended()
+			}
+			return posted, err
+		}
+		w := slot.Worker
 		n := min(sl.size-pos, sliceCapacity(w.Limits().SliceSize, u.content.key))
 		if n <= 0 {
+			slot.Release()
 			return posted, capacityError(w)
 		}
 		r := &abortable{r: io.NewSectionReader(f, pos, n), u: u}
-		slice, err := u.s.uploadSlice(u.s.bg, w, u.ch, u.content.key, sl.offset+pos, r, n)
+		slice, err := u.s.uploadSlice(slot, u.ch, u.content.key, sl.offset+pos, r, n)
+		slot.Release()
 		if slice.Locations != nil {
 			posted = append(posted, slice)
 			if rerr := u.s.recordSlice(u.id, slice); rerr != nil && err == nil {
 				err = rerr
 			}
 		}
-		if err != nil {
+		_, authLost := telegram.AsAuthLost(err)
+		switch {
+		case err == nil:
+			pos += n
+		case slice.Locations == nil && (errors.Is(err, schedule.ErrFlooded) || authLost):
+			u.s.o.Log.Info("sending a slice again with another Worker", "upload", u.key.name,
+				"credential", u.key.credential, "offset", sl.offset+pos, "worker", w.Name, "err", err)
+			if authLost {
+				lost = append(lost, w)
+			}
+		default:
+			if u.waits.Err() != nil {
+				err = u.ended()
+			}
 			return posted, fmt.Errorf("Worker %s: upload the slice at byte %d: %w", w.Name, sl.offset+pos, err)
 		}
-		pos += n
 	}
 	return posted, nil
+}
+
+// ended returns why the upload ended.
+func (u *upload) ended() error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.err == nil {
+		return ErrShuttingDown
+	}
+	return u.err
 }
 
 // abortable reads a spooled slice for the uploader and fails once the
