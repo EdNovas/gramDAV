@@ -13,10 +13,12 @@
 //
 // Chunked uploads (ADR-0004, upload.go) receive a large file in chunks over
 // several requests into the spool on local disk, at most two slices per
-// upload, and upload each slice as soon as it is complete. Every upload and
-// every message it posts is recorded in the database, so that what a
-// cancelled, failed or interrupted upload posted is deleted, also after a
-// restart.
+// upload, and upload each slice as soon as it is complete.
+//
+// Every upload, plain or chunked, and every message it posts is recorded in
+// the database (records.go) until the transaction that commits its file, so
+// that what a cancelled, failed or interrupted upload posted is deleted,
+// also after a restart.
 //
 // Reading: a File reads a range of a file in aligned blocks of
 // telegram.MaxGetFileLimit and crops them. Any Worker can read any slice: it
@@ -130,11 +132,11 @@ func New(ctx context.Context, o Options) (*Store, error) {
 	return s, nil
 }
 
-// Close stops uploads and waits until they have returned. A chunked upload
-// stopped here is cleaned up when the next Store starts.
+// Close stops uploads and waits until they have returned. An upload stopped
+// here is cleaned up when the next Store starts.
 //
-// A plain PUT stopped here may already have posted slices that are then
-// never deleted.
+// Stopping interrupts a slice being sent; should Telegram post it anyway,
+// gramDAV never learns its message ID and the message is an orphan.
 func (s *Store) Close() {
 	s.stop()
 	s.wg.Wait()
