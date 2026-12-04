@@ -27,6 +27,7 @@ import (
 	"gramdav/internal/telegram/gotd"
 	"gramdav/internal/tree"
 	"gramdav/internal/webdav"
+	"gramdav/internal/worker"
 )
 
 // Options carries dependencies that tests replace. The zero value is what
@@ -38,7 +39,14 @@ type Options struct {
 	QueryTracer pgx.QueryTracer
 	// Telegram replaces real Telegram; tests set the in-memory fake.
 	Telegram telegram.Network
+	// WorkerRefresh is how often serve re-reads Worker limits from Telegram
+	// and picks up Workers logged in or disabled meanwhile; default
+	// DefaultWorkerRefresh.
+	WorkerRefresh time.Duration
 }
+
+// DefaultWorkerRefresh is the default of Options.WorkerRefresh.
+const DefaultWorkerRefresh = 10 * time.Minute
 
 func (o Options) logger() *slog.Logger {
 	if o.Logger != nil {
@@ -49,9 +57,9 @@ func (o Options) logger() *slog.Logger {
 
 // Network returns o.Telegram, or else real Telegram with the API credentials
 // in cfg.
-func (o Options) Network(cfg config.Config) (telegram.Network, error) {
+func (o Options) Network(cfg config.Config) telegram.Network {
 	if o.Telegram != nil {
-		return o.Telegram, nil
+		return o.Telegram
 	}
 	return gotd.New(cfg.Telegram.APIID, cfg.Telegram.APIHash, o.logger())
 }
@@ -83,13 +91,18 @@ type Server struct {
 	pool    *pgxpool.Pool
 	log     *slog.Logger
 	handler http.Handler
+	workers *worker.Manager
+	stop    context.CancelFunc
+	done    chan struct{}
 }
 
 // Open loads the master key, connects to the database, applies pending
-// migrations and builds the HTTP handler. It refuses to start without the
-// master key file.
+// migrations, connects the Workers and builds the HTTP handler. It refuses
+// to start without the master key file, or when a Worker session cannot be
+// decrypted with it.
 func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error) {
-	if _, err := masterkey.Load(cfg.MasterKeyFile); err != nil {
+	key, err := masterkey.Load(cfg.MasterKeyFile)
+	if err != nil {
 		return nil, err
 	}
 	log := opts.logger()
@@ -105,6 +118,23 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 	for _, m := range applied {
 		log.Info("applied database migration", "migration", m)
 	}
+	workers, err := worker.Open(ctx, worker.Deps{
+		Pool: pool, Key: key, Telegram: opts.Network(cfg), Config: cfg, Log: log,
+	})
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+	refresh := opts.WorkerRefresh
+	if refresh <= 0 {
+		refresh = DefaultWorkerRefresh
+	}
+	runCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		workers.Run(runCtx, refresh)
+	}()
 
 	dav := &webdav.Handler{
 		Tree:        tree.NewStore(pool),
@@ -125,7 +155,7 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprintln(w, "ok")
 	})
-	return &Server{pool: pool, log: log, handler: mux}, nil
+	return &Server{pool: pool, log: log, handler: mux, workers: workers, stop: stop, done: done}, nil
 }
 
 // Handler returns the HTTP handler for the WebDAV and health endpoints.
@@ -157,5 +187,11 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	return nil
 }
 
-// Close releases the database pool. Call it after Serve returns.
-func (s *Server) Close() { s.pool.Close() }
+// Close stops background work, disconnects the Workers and releases the
+// database pool. Call it after Serve returns.
+func (s *Server) Close() {
+	s.stop()
+	<-s.done
+	s.workers.Close()
+	s.pool.Close()
+}

@@ -33,15 +33,11 @@ func (c command) workerDeps(ctx context.Context, cfg config.Config) (worker.Deps
 	if err != nil {
 		return worker.Deps{}, nil, err
 	}
-	network, err := c.app.Network(cfg)
-	if err != nil {
-		return worker.Deps{}, nil, err
-	}
 	pool, err := db.Connect(ctx, cfg.Database.URL, db.Options{})
 	if err != nil {
 		return worker.Deps{}, nil, err
 	}
-	d := worker.Deps{Pool: pool, Key: key, Telegram: network, Config: cfg, Log: c.logger()}
+	d := worker.Deps{Pool: pool, Key: key, Telegram: c.app.Network(cfg), Config: cfg, Log: c.logger()}
 	return d, pool.Close, nil
 }
 

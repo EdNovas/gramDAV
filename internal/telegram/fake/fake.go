@@ -196,9 +196,11 @@ func (t *Telegram) Connect(ctx context.Context, s telegram.SessionStorage, o tel
 	return c, nil
 }
 
-// sessionPrefix starts every session the fake stores, so that tests can tell
+// SessionMarker starts every session the fake stores, so that tests can tell
 // a plaintext session from an encrypted one.
-const sessionPrefix = "gramdav-fake-session:"
+const SessionMarker = "gramdav-fake-session:"
+
+const sessionPrefix = SessionMarker
 
 type client struct {
 	t       *Telegram

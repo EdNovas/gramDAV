@@ -58,7 +58,8 @@ type Credential struct {
 }
 
 type options struct {
-	configure []func(*config.Config)
+	configure     []func(*config.Config)
+	workerRefresh time.Duration
 }
 
 // Option changes how Start sets up the server.
@@ -67,6 +68,12 @@ type Option func(*options)
 // WithConfig lets a test change the config before the server starts.
 func WithConfig(f func(*config.Config)) Option {
 	return func(o *options) { o.configure = append(o.configure, f) }
+}
+
+// WithWorkerRefresh makes the server refresh its Workers (limits from
+// Telegram, Workers logged in or disabled meanwhile) every d.
+func WithWorkerRefresh(d time.Duration) Option {
+	return func(o *options) { o.workerRefresh = d }
 }
 
 // DefaultQuota is the quota a test server reports unless WithConfig changes it.
@@ -107,7 +114,12 @@ func Start(t testing.TB, opts ...Option) *Server {
 	s.Config = loaded
 
 	ctx, cancel := context.WithCancel(context.Background())
-	srv, err := app.Open(ctx, loaded, app.Options{Logger: s.logger, QueryTracer: &s.statements, Telegram: s.Telegram})
+	srv, err := app.Open(ctx, loaded, app.Options{
+		Logger:        s.logger,
+		QueryTracer:   &s.statements,
+		Telegram:      s.Telegram,
+		WorkerRefresh: o.workerRefresh,
+	})
 	if err != nil {
 		cancel()
 		t.Fatalf("start gramdav: %v", err)
