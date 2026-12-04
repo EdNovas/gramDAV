@@ -1,6 +1,6 @@
 # 10 元数据备份
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 03
 
 ## 目标
@@ -57,3 +57,5 @@ Blocked by: 03
 
 - 备份默认开启：`[backup]` 新增 `enabled`（默认 `true`），开启而没有 `dir` 时 `serve` 拒绝启动（与没有主密钥时一样），要不备份必须明确写 `enabled = false`，此时日志和 `/healthz` 显示 `backup: off`。上面“`dir` 不配置时 `serve` 不备份”一条不再成立。测试服务器默认 `enabled = false`，备份相关测试开启它并给出目录。
 - `[backup] retention` 改名为 `keep`（`config.Backup.Keep`），“保留期”只指内容的保留期。
+
+2026-12-04，已完成并合入集成分支 `gramdav-v1`（含代码评审后的修复）。gofmt、go vet 和 `go test -race ./...` 全部通过（真实 PostgreSQL 17、rclone v1.76.0、模拟 Telegram）。需要真实 Telegram 的部分留给 13。

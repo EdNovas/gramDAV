@@ -1,6 +1,6 @@
 # 04 文件内容加密
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 03
 
 ## 目标
@@ -62,3 +62,5 @@ Blocked by: 03
 
 - 没有连接真实 Telegram（13）。加密只改变上传的字节，不改变与 Telegram 的交互方式。
 - 未测大文件（GiB 级切片）的加解密吞吐；每段解密都分配新内存，07 重写读取时可以复用缓冲区。
+
+2026-12-04，已完成并合入集成分支 `gramdav-v1`（含代码评审后的修复）。gofmt、go vet 和 `go test -race ./...` 全部通过（真实 PostgreSQL 17、rclone v1.76.0、模拟 Telegram）。需要真实 Telegram 的部分留给 13。

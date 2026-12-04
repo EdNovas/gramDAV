@@ -1,6 +1,6 @@
 # 06 多 Worker 调度、每日上限与限流
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 05
 
 ## 目标
@@ -97,3 +97,5 @@ Blocked by: 05
 - 普通 PUT 也经暂存：请求体按切片写入暂存，切片由与分块上传相同的 `upload.send` 上传。长限流或 Worker 失效时改由其他 Worker 从暂存重传，不再返回 503；全部 Worker 都在等待时，等满 `Wait` 才返回 503。上面“普通 PUT 没有暂存”一条不再成立。
 - 选择 Worker 的规则改为：未被限流、未达每日上限的 Worker 总是优先，它们都忙时切片等待，不再交给已超上限的 Worker；只有不存在未被限流、未达上限的 Worker 时，才用已超上限的 Worker（已开始的上传和普通 PUT 可以超出）。超过 4 分钟的限流换 Worker 时同样遵守。上面“全部达到上限时仍从超限的 Worker 中选”一条的前提由此收紧。
 - `gramdav check` 在 `serve` 运行时交给 `serve` 执行，与 `serve` 共用限流状态；`channel` 命令只能在 `serve` 停止时运行（见 02、09 的评审后修复）。上面“多个进程彼此不知道对方的限流状态”一条不再成立。
+
+2026-12-04，已完成并合入集成分支 `gramdav-v1`（含代码评审后的修复）。gofmt、go vet 和 `go test -race ./...` 全部通过（真实 PostgreSQL 17、rclone v1.76.0、模拟 Telegram）。需要真实 Telegram 的部分留给 13。

@@ -1,6 +1,6 @@
 # 01 项目骨架与只含元数据的目录树
 
-Status: ready-for-agent
+Status: resolved
 
 ## 目标
 
@@ -79,3 +79,5 @@ Status: ready-for-agent
 - 配额已用量非零的情形：本 issue 只能创建空文件，测试只验证了已用量为 0、总量和可用量来自配置。03 应补上非零断言。
 - 百万级文件的实际耗时没有测，只验证了移动目录的语句数与文件数无关。
 - 已知竞争：删除目录的同时往其中新建条目，删除会因外键冲突返回 500，rclone 重试即可。
+
+2026-12-04，已完成并合入集成分支 `gramdav-v1`（含代码评审后的修复）。gofmt、go vet 和 `go test -race ./...` 全部通过（真实 PostgreSQL 17、rclone v1.76.0、模拟 Telegram）。需要真实 Telegram 的部分留给 13。

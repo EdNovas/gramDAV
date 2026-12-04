@@ -1,6 +1,6 @@
 # 02 Worker 登录与存储频道
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 01
 
 ## 目标
@@ -77,3 +77,5 @@ Blocked by: 01
 **评审后修复（2026-12-04）**
 
 - 同一时间只有一个进程连接 Worker：`serve` 运行期间持有 PostgreSQL 会话级咨询锁（`db.LockWorkers`、`db.LockServe`）。`channel create/sync` 在 `serve` 运行时拒绝执行，提示先停止 `serve`；第二个 `serve` 拒绝启动；`channel` 命令运行时 `serve` 也拒绝启动。上面“命令行与 serve 同时使用同一会话”的情况不再发生，部署文档的 Worker 与频道步骤已相应修改。
+
+2026-12-04，已完成并合入集成分支 `gramdav-v1`（含代码评审后的修复）。gofmt、go vet 和 `go test -race ./...` 全部通过（真实 PostgreSQL 17、rclone v1.76.0、模拟 Telegram）。需要真实 Telegram 的部分留给 13。

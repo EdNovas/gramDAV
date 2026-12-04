@@ -165,17 +165,17 @@ Status: needs-triage
 
 | 编号 | 内容 | 依赖 | 状态 |
 |---|---|---|---|
-| 01 | 项目骨架与只含元数据的目录树 | — | ready-for-agent |
-| 02 | Worker 登录与存储频道 | 01 | ready-for-agent |
-| 03 | 普通 PUT 与 Range 读取 | 02 | ready-for-agent |
-| 04 | 文件内容加密 | 03 | ready-for-agent |
-| 05 | 大文件分块上传与暂存 | 04 | ready-for-agent |
-| 06 | 多 Worker 调度、每日上限与限流 | 05 | ready-for-agent |
-| 07 | 读取：预读、慢请求重发与多 Worker 读取 | 06 | ready-for-agent |
-| 08 | 删除、覆盖与保留期 | 03 | ready-for-agent |
-| 09 | 完整性检查与受损文件 | 03 | ready-for-agent |
-| 10 | 元数据备份 | 03 | ready-for-agent |
-| 11 | 指标、部署产物与部署文档 | 07、08、09、10 | ready-for-agent |
+| 01 | 项目骨架与只含元数据的目录树 | — | resolved |
+| 02 | Worker 登录与存储频道 | 01 | resolved |
+| 03 | 普通 PUT 与 Range 读取 | 02 | resolved |
+| 04 | 文件内容加密 | 03 | resolved |
+| 05 | 大文件分块上传与暂存 | 04 | resolved |
+| 06 | 多 Worker 调度、每日上限与限流 | 05 | resolved |
+| 07 | 读取：预读、慢请求重发与多 Worker 读取 | 06 | resolved |
+| 08 | 删除、覆盖与保留期 | 03 | resolved |
+| 09 | 完整性检查与受损文件 | 03 | resolved |
+| 10 | 元数据备份 | 03 | resolved |
+| 11 | 指标、部署产物与部署文档 | 07、08、09、10 | resolved |
 | 12 | 服务端复制（COPY） | — | wontfix：v1 不支持 |
 | 13 | 真实 Telegram 冒烟测试 | 11 | ready-for-human |
 

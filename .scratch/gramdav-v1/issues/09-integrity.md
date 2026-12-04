@@ -1,6 +1,6 @@
 # 09 完整性检查与受损文件
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 03
 
 ## 目标
@@ -66,3 +66,5 @@ Blocked by: 03
 
 - 读取时 Telegram 返回的字节少于该块应有的长度：重新获取消息。消息已不存在、或文档大小与切片存储大小不符时，标记该位置丢失并返回 410（文件出现在 `gramdav damaged` 中）；文档完好时视为暂时故障，重发该块（优先换 Worker），连续三次仍不足则在响应头发出前返回 503（`content.ErrShortRead`），之后断开连接，均不标记丢失。此前这种情况直接返回 410 且不记录。
 - `gramdav check` 在 `serve` 运行时不再自己连接 Worker：它在 `check_requests` 表（迁移 0012）插入一行并 NOTIFY，由 `serve` 用自己的连接和调度执行检查，把报告写回该行，命令等待结果后照常输出（另一个检查在跑时仍报“already running”；`serve` 中途停止时报错）。`serve` 停止时命令持有 `db.LockWorkers` 自己检查。上面 AUTH_KEY_DUPLICATED 一条不再适用。
+
+2026-12-04，已完成并合入集成分支 `gramdav-v1`（含代码评审后的修复）。gofmt、go vet 和 `go test -race ./...` 全部通过（真实 PostgreSQL 17、rclone v1.76.0、模拟 Telegram）。需要真实 Telegram 的部分留给 13。

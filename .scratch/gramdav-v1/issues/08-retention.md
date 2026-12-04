@@ -1,6 +1,6 @@
 # 08 删除、覆盖与保留期
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 03
 
 ## 目标
@@ -59,3 +59,5 @@ Blocked by: 03
 
 - 没有连接真实 Telegram（13）：真实 `channels.deleteMessages` 对已删除的消息 ID 是否同样不报错、删除消息的限流阈值，都只在模拟中验证。
 - 百万级内容一次过期时，标记清理是一条 `UPDATE`，之后按 1000 个内容一批处理，大库上的耗时没有测。
+
+2026-12-04，已完成并合入集成分支 `gramdav-v1`（含代码评审后的修复）。gofmt、go vet 和 `go test -race ./...` 全部通过（真实 PostgreSQL 17、rclone v1.76.0、模拟 Telegram）。需要真实 Telegram 的部分留给 13。

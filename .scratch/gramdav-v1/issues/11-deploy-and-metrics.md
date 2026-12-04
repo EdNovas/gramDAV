@@ -1,6 +1,6 @@
 # 11 指标、部署产物与部署文档
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 07, 08, 09, 10
 
 ## 目标
@@ -91,3 +91,5 @@ systemd 单元文件和 Dockerfile，两者使用同一个二进制。
 - 两者用同一个二进制：只验证了 Dockerfile 与文档的构建命令一致，以及本机 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64|arm64` 都能构建出静态 ELF。
 - 文档里的 rclone 挂载、mergerfs（NC 分支、`category.create=ff`）、`rclone rc vfs/refresh`、Caddy/nginx 配置和 systemd 定时器都没有实际运行，只按各自文档编写；rclone 远端配置的 `vendor = nextcloud`、`nextcloud_chunk_size = 64M` 与 e2e 测试用的相同（测试写作 `64Mi`，rclone 里两者都是 64 MiB）。
 - 指标在模拟 Telegram 下验证；真实 Telegram 下的流量计数、`FLOOD_PREMIUM_WAIT` 计数留给 13。
+
+2026-12-04，已完成并合入集成分支 `gramdav-v1`（含代码评审后的修复）。gofmt、go vet 和 `go test -race ./...` 全部通过（真实 PostgreSQL 17、rclone v1.76.0、模拟 Telegram）。需要真实 Telegram 的部分留给 13。

@@ -1,6 +1,6 @@
 # 03 普通 PUT 与 Range 读取
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 02
 
 ## 目标
@@ -91,3 +91,5 @@ Blocked by: 02
 - 服务关闭时，仍在后台进行的、客户端已放弃的上传会被取消；若 Telegram 此时已发出消息，这条消息会成为孤儿。删除消息失败时只记日志。05 把上传状态写入数据库后再处理。
 - 切片大小小于请求体时（只在测试配置中出现），第一个切片的确认若卡住，请求体的读取也会停住，此时 4 分钟的计时还没开始，只能靠客户端自己的超时。
 - 每次 PUT 都汇总一次全部 `slice_locations` 来算各频道的用量，大库（百万级切片）上的耗时没有测。读取不汇总。
+
+2026-12-04，已完成并合入集成分支 `gramdav-v1`（含代码评审后的修复）。gofmt、go vet 和 `go test -race ./...` 全部通过（真实 PostgreSQL 17、rclone v1.76.0、模拟 Telegram）。需要真实 Telegram 的部分留给 13。

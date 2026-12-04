@@ -1,6 +1,6 @@
 # 07 读取：预读、慢请求重发与多 Worker 读取
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 06
 
 ## 目标
@@ -82,3 +82,5 @@ Blocked by: 06
 - 没有连接真实 Telegram（13）：8 条下载连接、预读 8 块、3 秒重发阈值能否达到 prototype 第三轮的 8–9 MiB/s，以及重发是否会更快触发限流，都没有实测。下载连接数与预读窗口的最佳组合需要用真实账号再测。
 - gotd 的 `FilePoolSize` 是每个 DC 一个连接池；跨 DC 读取（每个 DC 各 8 条连接）没有验证。
 - 真实读取中，客户端暂停播放但不断开连接时，读取流会一直占着名额；rclone 的 VFS 下载器空闲后会关闭连接，但具体时间没有测。
+
+2026-12-04，已完成并合入集成分支 `gramdav-v1`（含代码评审后的修复）。gofmt、go vet 和 `go test -race ./...` 全部通过（真实 PostgreSQL 17、rclone v1.76.0、模拟 Telegram）。需要真实 Telegram 的部分留给 13。
