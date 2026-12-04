@@ -229,6 +229,51 @@ func TestMoveAnswers423WhileTelegramIsSlowToConfirmTheLastSlicesAndThenSucceeds(
 	expectEmptySpool(t, s)
 }
 
+// holdSendDocument makes Telegram post nothing while hold reports true.
+func holdSendDocument(s *gramdavtest.Server, hold func() bool, release <-chan struct{}) {
+	s.Telegram.Intercept(func(ctx context.Context, c fake.Call) error {
+		if c.Method == fake.MethodSendDocument && hold() {
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	})
+}
+
+func TestAChunkThatFindsTheSpoolFullGets503AfterWaitingAndRcloneSendsItAgain(t *testing.T) {
+	var (
+		full    atomic.Int64
+		release = make(chan struct{})
+	)
+	s, _, rc := startWithStorage(t, withSliceSize(testSliceSize), gramdavtest.WithClientWait(300*time.Millisecond),
+		gramdavtest.WithMiddleware(countStatuses(isChunkPut, func(status int) {
+			if status == http.StatusServiceUnavailable && full.Add(1) == 2 {
+				close(release)
+			}
+		})))
+	// Telegram posts nothing until two chunk PUTs found the spool full.
+	holdSendDocument(s, func() bool { return full.Load() < 2 }, release)
+	local := writeLocal(t, map[string][]byte{"big.bin": randomBytes(7, chunkedSize)})
+	peak := watchSpool(t, s)
+
+	rc.MustRun(t, "copy", local, "alice:media", "--low-level-retries", "10")
+
+	if got := full.Load(); got < 2 {
+		t.Errorf("%d chunk PUTs were answered 503, want at least 2", got)
+	}
+	if p := peak(); p > 2*testSliceSize {
+		t.Errorf("the spool held up to %d bytes, more than two slices (%d bytes)", p, 2*testSliceSize)
+	}
+	rc.MustRun(t, "check", "--download", local, "alice:media")
+	if got, want := messageCount(s), slicesOf(chunkedSize); got != want {
+		t.Errorf("storage channels hold %d messages, want one per slice: %d", got, want)
+	}
+	expectEmptySpool(t, s)
+}
+
 // uploadPath is the path of name in the upload directory dir of user.
 func uploadPath(user, dir, name string) string {
 	return "/dav/uploads/" + user + "/" + dir + "/" + name
