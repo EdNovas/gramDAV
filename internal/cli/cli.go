@@ -47,6 +47,12 @@ Commands:
   channel sync                 make every active Worker a member and admin of
                                every storage channel; run it after adding a Worker
   channel list                 list storage channels
+  restore list [PATH]          list deleted and overwritten content still in its
+                               retention period (only from PATH and below)
+  restore [-to PATH] [-overwrite] ID...
+                               put content back at the path it was deleted from,
+                               or at PATH; refuses to replace a file unless
+                               -overwrite is given
 
 Every command takes -config PATH (default $GRAMDAV_CONFIG, else ` + DefaultConfigPath + `).
 `
@@ -104,6 +110,8 @@ func (e Env) Run(ctx context.Context, args []string) error {
 		return c.worker(ctx, rest)
 	case "channel":
 		return c.channel(ctx, rest)
+	case "restore":
+		return c.restore(ctx, rest)
 	case "help":
 		fmt.Fprint(stdout, usage)
 		return nil
