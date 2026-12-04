@@ -24,7 +24,7 @@ damaged files: 0
 
 - `database: ok`：数据库可用。
 - `workers connected: N`：已连接 Telegram、正在使用的 Worker 数。之后每个被停用的 Worker 一行，写明停用时间和原因。
-- `backup: ...`：最近一次备份、下次备份的时间；备份失败时是 `backup: FAILED at ...` 加原因；没有配置 `[backup] dir` 时是 `backup: off`。
+- `backup: ...`：最近一次备份、下次备份的时间；备份失败时是 `backup: FAILED at ...` 加原因；`[backup] enabled = false` 关闭备份时是 `backup: off`。
 - `damaged files: N`：受损文件数。
 
 ## /metrics
@@ -61,7 +61,7 @@ damaged files: 0
 | `gramdav_damaged_files` | gauge | | 受损文件数（`gramdav damaged` 列出它们） |
 | `gramdav_integrity_last_check_timestamp_seconds` | gauge | | 最近一次完整性检查结束的时间（Unix 时间）；还没检查过为 0 |
 | `gramdav_integrity_last_check_unchecked_messages` | gauge | | 最近一次完整性检查中，因为没有 Worker 能读对应频道而没查到的消息数 |
-| `gramdav_backup_enabled` | gauge | | 配置了 `[backup] dir` 为 1，否则为 0 |
+| `gramdav_backup_enabled` | gauge | | 备份开启为 1，`[backup] enabled = false` 关闭时为 0 |
 | `gramdav_backup_failing` | gauge | | 最近一次备份失败为 1；一个 `backup.interval` 后重试 |
 | `gramdav_backup_last_success_timestamp_seconds` | gauge | | 备份目录里最新一份备份的开始时间（Unix 时间）；没有备份为 0 |
 | `gramdav_backup_last_failure_timestamp_seconds` | gauge | | `serve` 启动以来最近一次备份失败的时间；没有失败过为 0 |

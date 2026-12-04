@@ -7,7 +7,7 @@ PostgreSQL 是元数据的唯一权威，只做本地备份（ADR-0003）。存�
 ## 备份
 
 - `gramdav serve` 每隔 `[backup] interval`（默认 6 小时，从目录里最新一份备份的时间算起）运行一次 `pg_dump`；`gramdav backup` 立即备份一次。
-- 备份写到 `[backup] dir`，这个目录应在另一块物理盘上。gramDAV 不会自己创建它，备份盘没挂载时备份失败，不会悄悄写到系统盘。
+- 备份写到 `[backup] dir`，这个目录应在另一块物理盘上。没有配置它时 `serve` 拒绝启动，除非 `[backup] enabled = false` 明确关闭备份。gramDAV 不会自己创建它，备份盘没挂载时备份失败，不会悄悄写到系统盘。
 - 文件名是 `gramdav-YYYYMMDDTHHMMSSZ.dump`，时间是备份开始时的 UTC 时间，格式是 `pg_dump` 的自定义格式（`--format=custom`）。名字带 `.partial-` 的是正在进行或中断的备份，不能用来恢复。
 - 每次备份成功后，删除早于 `[backup] retention`（默认 14 天）的备份。备份失败时不删除任何旧备份。
 - 备份失败时 `serve` 继续运行，日志里有 `metadata backup failed`，`/healthz` 显示 `backup: FAILED ...`，指标 `gramdav_backup_failing` 为 1（见 [metrics.md](metrics.md)），下次在一个间隔后再试。修好后可以运行 `gramdav backup` 确认。

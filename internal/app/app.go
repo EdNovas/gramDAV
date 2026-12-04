@@ -126,14 +126,20 @@ type Server struct {
 
 // Open loads the master key, connects to the database, applies pending
 // migrations, connects the Workers and builds the HTTP handler. It refuses
-// to start without the master key file, when a Worker session cannot be
-// decrypted with it, or when another process is connected to the Workers:
+// to start without the master key file, without a backup directory unless
+// backups are turned off ([backup] enabled = false), when a Worker session
+// cannot be decrypted with the master key, or when another process is
+// connected to the Workers:
 // another serve, or a command such as `gramdav channel sync` (a Worker's
 // Telegram session must not be used by two processes at once).
 func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error) {
 	key, err := masterkey.Load(cfg.MasterKeyFile)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.Backup.Enabled && cfg.Backup.Dir == "" {
+		return nil, errors.New("no backup directory: set dir in the [backup] section to a directory on another physical disk than the database, " +
+			"or set enabled = false there to run without metadata backups (losing the database then loses every file)")
 	}
 	log := opts.logger()
 	pool, err := db.Connect(ctx, cfg.Database.URL, db.Options{QueryTracer: opts.QueryTracer})

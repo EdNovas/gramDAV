@@ -22,7 +22,7 @@ func withBackups(t *testing.T, dir string) gramdavtest.Option {
 	t.Helper()
 	pgDump := testenv.PgTool(t, "pg_dump")
 	return gramdavtest.WithConfig(func(c *config.Config) {
-		c.Backup.Dir = dir
+		c.Backup.Enabled, c.Backup.Dir = true, dir
 		c.Backup.PgDump = pgDump
 	})
 }
@@ -238,7 +238,7 @@ func TestServeKeepsServingAndReportsBackupFailures(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := gramdavtest.Start(t, gramdavtest.WithConfig(func(c *config.Config) {
-				c.Backup.Dir = t.TempDir()
+				c.Backup.Enabled, c.Backup.Dir = true, t.TempDir()
 				c.Backup.PgDump = tc.pgDump
 			}))
 			alice := s.AddCredential(t, "alice", false)
@@ -252,10 +252,26 @@ func TestServeKeepsServingAndReportsBackupFailures(t *testing.T) {
 	}
 }
 
-func TestHealthSaysBackupsAreOffWithoutABackupDirectory(t *testing.T) {
-	s := gramdavtest.Start(t)
+func TestHealthSaysBackupsAreOffWhenTheyAreTurnedOff(t *testing.T) {
+	s := gramdavtest.Start(t, gramdavtest.WithConfig(func(c *config.Config) {
+		c.Backup.Enabled, c.Backup.Dir = false, t.TempDir()
+	}))
 
 	if h := health(t, s); !strings.Contains(h, "backup: off") {
 		t.Errorf("/healthz does not say backups are off:\n%s", h)
+	}
+}
+
+func TestServeRefusesToStartWithoutABackupDirectoryUnlessBackupsAreTurnedOff(t *testing.T) {
+	s := gramdavtest.Start(t, gramdavtest.WithWorkers("alice"))
+	s.Stop(t)
+
+	err := s.OpenSecond(t, func(c *config.Config) { c.Backup.Enabled, c.Backup.Dir = true, "" })
+
+	if err == nil || !strings.Contains(err.Error(), "[backup]") || !strings.Contains(err.Error(), "enabled = false") {
+		t.Errorf("serve with backups on and no backup directory: err = %v, want one asking for dir in [backup] or enabled = false", err)
+	}
+	if err := s.OpenSecond(t, func(c *config.Config) { c.Backup.Enabled, c.Backup.Dir = false, "" }); err != nil {
+		t.Errorf("serve with backups turned off: %v", err)
 	}
 }

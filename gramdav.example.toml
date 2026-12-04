@@ -59,9 +59,11 @@ enabled = true
 # and its backups loses every file. `serve` runs pg_dump every interval,
 # counted from the newest backup in dir, and `gramdav backup` runs it once.
 #
+# serve refuses to start without dir unless enabled = false turns scheduled
+# backups off; it then says so in its log and on /healthz.
+enabled = true
 # Directory for backups, on another physical disk than the database. It must
-# exist: gramDAV never creates it, so an unmounted disk fails loudly. Without
-# dir, serve makes no backups and says so in its log and on /healthz.
+# exist: gramDAV never creates it, so an unmounted disk fails loudly.
 dir = "/mnt/backup-disk/gramdav"
 interval = "6h"
 # Backups older than this are deleted after each successful backup.

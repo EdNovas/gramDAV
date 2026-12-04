@@ -26,7 +26,7 @@ type Scheduler struct {
 
 // Status is what the Scheduler knows about backups, for health and metrics.
 type Status struct {
-	// Off means no backup directory is configured.
+	// Off means backups are turned off ([backup] enabled = false).
 	Off bool
 	// LastSuccess is when the newest backup started, LastFile its path.
 	// Both are zero before the first backup.
@@ -48,7 +48,7 @@ func (s Status) String() string {
 	at := func(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 	switch {
 	case s.Off:
-		return "backup: off: set dir in the [backup] section to back the database up"
+		return "backup: off ([backup] enabled = false): losing the database loses every file"
 	case s.Failing():
 		last := "never"
 		if !s.LastSuccess.IsZero() {
@@ -62,10 +62,10 @@ func (s Status) String() string {
 }
 
 // NewScheduler returns a Scheduler for backups of the database at
-// databaseURL into cfg.Dir; an empty cfg.Dir means backups are off.
+// databaseURL into cfg.Dir, unless cfg.Enabled is false.
 func NewScheduler(databaseURL string, cfg config.Backup, log *slog.Logger) *Scheduler {
 	s := &Scheduler{databaseURL: databaseURL, cfg: cfg, log: log}
-	if cfg.Dir == "" {
+	if !cfg.Enabled {
 		s.status.Off = true
 		return s
 	}
@@ -76,7 +76,7 @@ func NewScheduler(databaseURL string, cfg config.Backup, log *slog.Logger) *Sche
 // Status returns the current status, including backups made meanwhile by
 // `gramdav backup`.
 func (s *Scheduler) Status() Status {
-	if s.cfg.Dir != "" {
+	if s.cfg.Enabled {
 		s.noteNewest()
 	}
 	s.mu.Lock()
@@ -86,8 +86,8 @@ func (s *Scheduler) Status() Status {
 
 // Run makes backups when they are due until ctx is cancelled.
 func (s *Scheduler) Run(ctx context.Context) {
-	if s.cfg.Dir == "" {
-		s.log.Warn("metadata backups are off: set dir in the [backup] section of the config file")
+	if !s.cfg.Enabled {
+		s.log.Warn("metadata backups are off ([backup] enabled = false): losing the database loses every file")
 		return
 	}
 	for {

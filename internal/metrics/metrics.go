@@ -172,7 +172,7 @@ func (src Sources) channels(ctx context.Context) ([]*family, error) {
 func (src Sources) backups(context.Context) ([]*family, error) {
 	st := src.Backups.Status()
 	return []*family{
-		gauge("gramdav_backup_enabled", "Whether serve backs the database up (1: backup.dir is set) or not (0).").
+		gauge("gramdav_backup_enabled", "Whether serve backs the database up (1) or backups are turned off with backup.enabled = false (0).").
 			add(boolValue(!st.Off)),
 		gauge("gramdav_backup_failing", "Whether the last backup attempt failed (1) or not (0); serve tries again one backup.interval later.").
 			add(boolValue(st.Failing())),

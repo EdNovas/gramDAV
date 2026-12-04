@@ -380,7 +380,7 @@ gramDAV 不支持 WebDAV 的 COPY，返回 501（ticket 12 的决定）。
 ## 备份
 
 - **主密钥另存离线副本。** 主密钥文件（裸 Linux：`/var/lib/gramdav/master.key`；Docker：`deploy/docker/state/master.key`）保护所有文件密钥和 Worker 会话，它不在数据库里，也不在元数据备份里。`gramdav init` 之后立刻把它的内容（64 个十六进制字符）存一份离线副本，例如放进密码管理器，或者打印出来锁好。丢了它，加密的文件都无法读取，Worker 也要重新登录。
-- **元数据备份放在另一块物理盘。** PostgreSQL 是唯一知道哪些消息组成哪个文件的地方，存储频道里的消息不自描述。`serve` 每 6 小时 `pg_dump` 一次到 `[backup] dir`，保留 14 天；`gramdav backup` 立即备份一次。备份目录必须在与数据库不同的物理盘上，gramDAV 不会自己创建它，盘没挂载时备份失败并告警（`gramdav_backup_failing`），不会写到系统盘。
+- **元数据备份放在另一块物理盘。** PostgreSQL 是唯一知道哪些消息组成哪个文件的地方，存储频道里的消息不自描述。`serve` 每 6 小时 `pg_dump` 一次到 `[backup] dir`，保留 14 天；`gramdav backup` 立即备份一次。没有配置 `[backup] dir` 时 `serve` 拒绝启动；确实不要备份时，要在 `[backup]` 里明确写 `enabled = false`。备份目录必须在与数据库不同的物理盘上，gramDAV 不会自己创建它，盘没挂载时备份失败并告警（`gramdav_backup_failing`），不会写到系统盘。
 - **恢复元数据备份**的步骤和后果见 [restore.md](restore.md)（包括 Docker 下的命令）。只有数据库损坏或丢失时才需要它。
 
 ### 找回删除的文件

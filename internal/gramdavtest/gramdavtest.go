@@ -149,6 +149,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 	cfg.HTTP = config.HTTP{Listen: "127.0.0.1:0"}
 	cfg.WebDAV.Quota = DefaultQuota
 	cfg.Upload.SpoolDir = "spool" // next to the config file
+	cfg.Backup.Enabled = false    // tests that back up turn it on with a dir
 	for _, f := range o.configure {
 		f(&cfg)
 	}
@@ -269,12 +270,16 @@ func (s *Server) Stop(t testing.TB) {
 	}
 }
 
-// OpenSecond opens a second server with this server's config, as a second
-// `gramdav serve` would, closes it again if it opened, and returns the error
-// it failed with.
-func (s *Server) OpenSecond(t testing.TB) error {
+// OpenSecond opens a second server with this server's config, changed by
+// changes, as a second `gramdav serve` would, closes it again if it opened,
+// and returns the error it failed with.
+func (s *Server) OpenSecond(t testing.TB, changes ...func(*config.Config)) error {
 	t.Helper()
-	srv, err := app.Open(context.Background(), s.Config, s.app)
+	cfg := s.Config
+	for _, f := range changes {
+		f(&cfg)
+	}
+	srv, err := app.Open(context.Background(), cfg, s.app)
 	if err == nil {
 		srv.Close()
 	}

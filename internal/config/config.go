@@ -94,10 +94,13 @@ type Integrity struct {
 
 // Backup is the [backup] section: metadata backups with pg_dump (ADR-0003).
 type Backup struct {
+	// Enabled makes serve back up every Interval (the default). With it,
+	// serve refuses to start without Dir: losing the database without a
+	// backup loses every file. false turns scheduled backups off.
+	Enabled bool `toml:"enabled"`
 	// Dir is where backups go, on another physical disk than the database.
-	// Empty turns scheduled backups off. gramDAV never creates it, so that
-	// an unmounted backup disk is a failure rather than a silent write to
-	// the wrong disk.
+	// gramDAV never creates it, so that an unmounted backup disk is a
+	// failure rather than a silent write to the wrong disk.
 	Dir string `toml:"dir"`
 	// Interval is how often serve backs up.
 	Interval Duration `toml:"interval"`
@@ -256,6 +259,7 @@ func Default() Config {
 
 		Encryption: Encryption{Enabled: true},
 		Backup: Backup{
+			Enabled:   true,
 			Interval:  Duration(6 * time.Hour),
 			Retention: Duration(14 * 24 * time.Hour),
 			PgDump:    "pg_dump",

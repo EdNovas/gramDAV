@@ -492,7 +492,7 @@ func TestMetricsReportTheLastBackupAndWhetherBackupsFail(t *testing.T) {
 	t.Run("backups fail", func(t *testing.T) {
 		before := time.Now()
 		s := gramdavtest.Start(t, gramdavtest.WithConfig(func(c *config.Config) {
-			c.Backup.Dir = t.TempDir()
+			c.Backup.Enabled, c.Backup.Dir = true, t.TempDir()
 			c.Backup.PgDump = filepath.Join(t.TempDir(), "no-pg_dump")
 		}))
 		eventually(t, "/metrics reports the backup failing", func() bool {
