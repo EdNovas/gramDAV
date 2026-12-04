@@ -6,11 +6,13 @@ import (
 	"crypto/sha1"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"gramdav/internal/config"
 	"gramdav/internal/gramdavtest"
@@ -141,6 +143,36 @@ func TestOverwrittenAndDeletedContentKeepsItsSlicesInTheChannel(t *testing.T) {
 	if n := messageCount(s); n != 2 {
 		t.Errorf("after a delete the channels hold %d messages, want both still", n)
 	}
+}
+
+func TestPutAnswers503WhenTelegramConfirmsTooLateAndLeavesNoOrphan(t *testing.T) {
+	s, alice, _ := startWithStorage(t, gramdavtest.WithClientWait(200*time.Millisecond))
+	path := davPath("alice", "a.bin")
+	expectStatus(t, s.Do(t, "PUT", path, &alice, nil, "old content"), http.StatusCreated, "PUT old content")
+	release := make(chan struct{})
+	var deletes atomic.Int64
+	s.Telegram.Intercept(func(ctx context.Context, c fake.Call) error {
+		switch c.Method {
+		case fake.MethodSendDocument:
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		case fake.MethodDeleteMessages:
+			deletes.Add(1)
+		}
+		return nil
+	})
+
+	resp := s.Do(t, "PUT", path, &alice, nil, string(randomBytes(9, 100<<10)))
+
+	expectStatus(t, resp, http.StatusServiceUnavailable, "PUT that Telegram does not confirm in time")
+	if got := s.Do(t, "GET", path, &alice, nil, ""); got.Body != "old content" {
+		t.Errorf("after the refused PUT, GET returns %d bytes, want the old content", len(got.Body))
+	}
+	close(release)
+	eventually(t, "the late slice is deleted again", func() bool { return deletes.Load() > 0 && messageCount(s) == 1 })
 }
 
 func TestReadSurvivesFileReferencesExpiringMidway(t *testing.T) {
