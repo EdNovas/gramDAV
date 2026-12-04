@@ -186,6 +186,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 		Telegram:       s.Telegram,
 		WorkerRefresh:  o.workerRefresh,
 		ClientWait:     o.clientWait,
+		SendGrace:      2 * time.Second,
 		Now:            s.Clock.Now,
 		PurgeInterval:  o.purgeInterval,
 		MaxInPlaceWait: o.inPlace,

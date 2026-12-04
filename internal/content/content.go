@@ -57,6 +57,9 @@ import (
 // DefaultWait is the default of Options.Wait.
 const DefaultWait = 4 * time.Minute
 
+// DefaultSendGrace is the default of Options.SendGrace.
+const DefaultSendGrace = 30 * time.Second
+
 // Options are what a Store needs.
 type Options struct {
 	Tree *tree.Store
@@ -71,6 +74,10 @@ type Options struct {
 	// DefaultWait. rclone gives up on a request after 5 minutes without
 	// response headers.
 	Wait time.Duration
+	// SendGrace is how long Close lets slices whose bytes are all read
+	// finish being posted, so that their messages are recorded and
+	// deleted with their upload. Default DefaultSendGrace.
+	SendGrace time.Duration
 	// Key is the master key, which seals file keys.
 	Key masterkey.Key
 	// Encrypt makes new content encrypted (config encryption.enabled).
@@ -107,6 +114,11 @@ type Store struct {
 	bg   context.Context
 	stop context.CancelFunc
 	wg   sync.WaitGroup
+	// sends is what slices are sent to Telegram with. It outlives bg by up
+	// to Options.SendGrace, so that a slice being posted when the Store
+	// closes is recorded.
+	sends     context.Context
+	stopSends context.CancelFunc
 
 	uploadsMu sync.Mutex
 	// uploads are the chunked uploads in progress, and failed ones until
@@ -141,6 +153,9 @@ func New(ctx context.Context, o Options) (*Store, error) {
 	if o.Wait <= 0 {
 		o.Wait = DefaultWait
 	}
+	if o.SendGrace <= 0 {
+		o.SendGrace = DefaultSendGrace
+	}
 	if o.Now == nil {
 		o.Now = time.Now
 	}
@@ -157,19 +172,40 @@ func New(ctx context.Context, o Options) (*Store, error) {
 		return nil, err
 	}
 	bg, stop := context.WithCancel(context.Background())
-	s := &Store{o: o, bg: bg, stop: stop, uploads: map[uploadKey]*upload{}, live: map[int64]bool{}}
+	sends, stopSends := context.WithCancel(context.Background())
+	s := &Store{o: o, bg: bg, stop: stop, sends: sends, stopSends: stopSends,
+		uploads: map[uploadKey]*upload{}, live: map[int64]bool{}}
 	s.wg.Go(s.sweep)
 	return s, nil
 }
 
 // Close stops uploads and waits until they have returned. An upload stopped
-// here is cleaned up when the next Store starts.
+// here is cleaned up when the next Store starts, together with the messages
+// recorded for it.
 //
-// Stopping interrupts a slice being sent; should Telegram post it anyway,
-// gramDAV never learns its message ID and the message is an orphan.
+// No slice starts once Close is called, and a slice being sent stops before
+// it is posted unless all its bytes are read; one whose bytes are all read
+// gets up to Options.SendGrace to be posted and recorded. Close interrupts
+// it after that; should Telegram post it anyway, gramDAV never learns its
+// message ID and the message is an orphan.
 func (s *Store) Close() {
 	s.stop()
-	s.wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	grace := time.NewTimer(s.o.SendGrace)
+	defer grace.Stop()
+	select {
+	case <-done:
+	case <-grace.C:
+		s.o.Log.Warn("interrupted slices still being posted at shutdown; any that Telegram posts anyway are orphans",
+			"grace", s.o.SendGrace)
+		s.stopSends()
+		<-done
+	}
+	s.stopSends()
 }
 
 // usable reports whether some connected Worker can write to c.

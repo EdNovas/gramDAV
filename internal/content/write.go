@@ -161,7 +161,7 @@ func sliceCapacity(sliceSize int64, key *encryption.FileKey) int64 {
 func (s *Store) uploadSlice(slot *schedule.Slot, ch channel.Channel, offset, size int64, r io.Reader, stored int64) (tree.Slice, error) {
 	w := slot.Worker
 	cr := &countingReader{r: r}
-	msg, err := telegram.Upload(s.bg, slot.Client(), slot.Channel, cr, telegram.UploadOptions{
+	msg, err := telegram.Upload(s.sends, slot.Client(), slot.Channel, cr, telegram.UploadOptions{
 		Size:        stored,
 		MaxParts:    int(w.Limits().UploadLimit / telegram.PartSize),
 		OnFloodWait: slot.OnFloodWait,

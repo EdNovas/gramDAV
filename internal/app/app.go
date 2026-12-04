@@ -59,6 +59,9 @@ type Options struct {
 	// PurgeInterval is how often serve purges content whose retention
 	// period is over; default DefaultPurgeInterval.
 	PurgeInterval time.Duration
+	// SendGrace is how long shutting down lets a slice whose bytes are all
+	// sent be posted and recorded; default content.DefaultSendGrace.
+	SendGrace time.Duration
 	// MaxInPlaceWait is the longest flood wait an upload waits out with the
 	// same Worker; on a longer one it switches Workers. Default
 	// schedule.DefaultMaxInPlaceWait.
@@ -186,6 +189,7 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		Schedule:           sched,
 		MaxMessages:        cfg.Channels.MaxMessages,
 		Wait:               opts.ClientWait,
+		SendGrace:          opts.SendGrace,
 		Key:                key,
 		Encrypt:            cfg.Encryption.Enabled,
 		SpoolDir:           cfg.Upload.SpoolDir,

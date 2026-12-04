@@ -15,6 +15,9 @@
 //     has telegram.ConnectOptions.DownloadConnections connections for it:
 //     further requests wait for one, as with gotd's file pool.
 //   - GetMessages and DeleteMessages take at most 100 IDs.
+//   - A SendDocument whose context ends while it is in flight (after the
+//     interceptors) still posts the message, as Telegram may have taken the
+//     request; the caller gets the context's error and not the message.
 //
 // Tests inject faults with [Telegram.Intercept] (flood waits, latency, any
 // error, on any method of any account), [Telegram.RevokeSessions] and
@@ -637,6 +640,9 @@ func (c *client) SendDocument(ctx context.Context, ch telegram.Channel, f telegr
 	x.lastMessage++
 	m := &message{id: x.lastMessage, doc: doc.id}
 	x.messages[m.id] = m
+	if err := ctx.Err(); err != nil {
+		return telegram.Message{}, err
+	}
 	return telegram.Message{ID: m.id, Document: c.t.documentFor(acc, doc)}, nil
 }
 

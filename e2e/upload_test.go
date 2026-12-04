@@ -411,6 +411,45 @@ func TestTheSlicesOfARefusedPutThatGramdavStoppedBeforeDeletingAreDeletedAfterAR
 	eventually(t, "the refused slice is deleted", func() bool { return messageCount(s) == 0 })
 }
 
+func TestASliceBeingPostedWhenGramdavStopsIsRecordedAndDeletedAfterTheRestart(t *testing.T) {
+	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize))
+	posting, release := make(chan struct{}), make(chan struct{})
+	var held atomic.Bool
+	// Telegram takes the first slice's message, and answers only once
+	// gramDAV is stopping, or never.
+	s.Telegram.Intercept(func(ctx context.Context, c fake.Call) error {
+		if c.Method == fake.MethodSendDocument && held.CompareAndSwap(false, true) {
+			close(posting)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+		return nil
+	})
+	data := randomBytes(13, testSliceBytes+1000)
+	expectStatus(t, s.Do(t, "MKCOL", uploadPath("alice", "up", ""), &alice, nil, ""), http.StatusCreated, "MKCOL")
+	expectStatus(t, s.Do(t, "PUT", uploadPath("alice", "up", chunk(0, len(data)-1)), &alice, nil, string(data)),
+		http.StatusCreated, "PUT")
+	<-posting
+
+	stopped := make(chan struct{})
+	go func() {
+		s.Stop(t)
+		close(stopped)
+	}()
+	time.Sleep(200 * time.Millisecond)
+	close(release)
+	<-stopped
+	if n := messageCount(s); n != 1 {
+		t.Fatalf("storage channels hold %d messages, want the one Telegram took", n)
+	}
+	s.Restart(t)
+
+	eventually(t, "the stopped upload's message is deleted", func() bool { return messageCount(s) == 0 })
+	expectEmptySpool(t, s)
+}
+
 // uploadPath is the path of name in the upload directory dir of user.
 func uploadPath(user, dir, name string) string {
 	return "/dav/uploads/" + user + "/" + dir + "/" + name

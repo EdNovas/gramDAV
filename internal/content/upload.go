@@ -709,9 +709,10 @@ func (u *upload) ended() error {
 }
 
 // abortable reads a spooled slice for the uploader and fails once the
-// upload has ended. That stops a slice's upload before Telegram posts it;
-// cancelling the upload's context instead could interrupt the request that
-// posts it, and leave a message nobody knows about.
+// upload has ended or the Store is closing. That stops a slice's upload
+// before Telegram posts it; cancelling the upload's context instead could
+// interrupt the request that posts it, and leave a message nobody knows
+// about.
 type abortable struct {
 	r io.Reader
 	u *upload
@@ -723,6 +724,9 @@ func (a *abortable) Read(p []byte) (int, error) {
 	a.u.mu.Unlock()
 	if err != nil {
 		return 0, err
+	}
+	if a.u.s.bg.Err() != nil {
+		return 0, ErrShuttingDown
 	}
 	return a.r.Read(p)
 }
