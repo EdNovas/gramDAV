@@ -181,7 +181,8 @@ func (s *Store) abort(id int64, why string, posted []tree.Slice) {
 
 // deleteUpload deletes the messages the aborted upload id posted (those
 // recorded, and known) unless some content holds them, then the upload's
-// records. It logs what fails; the records then stay for the next try.
+// records. Flood waits are waited out (schedule.Scheduler.DeleteMessages).
+// It logs what fails; the records then stay for the next try.
 func (s *Store) deleteUpload(ctx context.Context, id int64, known []tree.Location, why string) {
 	err := func() error {
 		var (
@@ -227,7 +228,7 @@ func (s *Store) deleteUpload(ctx context.Context, id int64, known []tree.Locatio
 				if !ok {
 					return fmt.Errorf("no storage channel %d", ch)
 				}
-				if err := s.deleteMessageIDs(ctx, c, ids); err != nil {
+				if err := s.o.Schedule.DeleteMessages(ctx, c, ids); err != nil {
 					return fmt.Errorf("channel %q: %w", c.Title, err)
 				}
 			}

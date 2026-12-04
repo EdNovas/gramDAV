@@ -167,7 +167,7 @@ func (p *Purger) purge(ctx context.Context, batch []tree.Purging) (contents, mes
 			for i, m := range msgs[:n] {
 				ids[i] = m.id
 			}
-			if err := p.delete(ctx, ch, ids); err != nil {
+			if err := p.o.Schedule.DeleteMessages(ctx, ch, ids); err != nil {
 				errs = append(errs, fmt.Errorf("delete messages in storage channel %q: %w", ch.Title, err))
 				break
 			}
@@ -184,33 +184,4 @@ func (p *Purger) purge(ctx context.Context, batch []tree.Purging) (contents, mes
 		}
 	}
 	return contents, messages, errors.Join(errs...)
-}
-
-// delete deletes the messages ids of ch with a Worker the scheduler picks.
-// When Telegram asks to wait, it tells the scheduler, waits and tries
-// again.
-func (p *Purger) delete(ctx context.Context, ch channel.Channel, ids []int) error {
-	for {
-		w, tc, err := p.o.Schedule.Member(ctx, ch, nil)
-		if err != nil {
-			return err
-		}
-		err = w.Client().DeleteMessages(ctx, tc, ids)
-		f, ok := telegram.AsFloodWait(err)
-		if !ok {
-			if err != nil {
-				return fmt.Errorf("Worker %s: %w", w.Name, err)
-			}
-			return nil
-		}
-		p.o.Schedule.FloodWait(w, f)
-		p.o.Log.Info("Telegram asks to wait before deleting more messages", "worker", w.Name, "channel", ch.Title, "wait", f.Duration)
-		t := time.NewTimer(f.Duration)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return ctx.Err()
-		case <-t.C:
-		}
-	}
 }

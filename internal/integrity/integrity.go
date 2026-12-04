@@ -248,13 +248,9 @@ func (c *Checker) checkChannel(ctx context.Context, conn *pgx.Conn, ch channel.C
 }
 
 // getMessages asks for the messages ids of ch and returns the IDs of those
-// that hold a document. It asks the first connected member Worker by name
-// that is not flood-waited (the scheduler's pick); when that fails, the
-// next one. A flood wait is reported to the scheduler, so the Worker gets
-// no other task meanwhile, and waited out in full; then the Worker is asked
-// again: the check is in no hurry, and spreading its requests over more
-// Workers would only get those flood waits too, which reads would then run
-// into.
+// that hold a document. It asks the member Worker the scheduler picks,
+// waiting out flood waits in full (schedule.Scheduler.Background); when
+// that fails, the next one.
 func (c *Checker) getMessages(ctx context.Context, ch channel.Channel, ids []int32) (map[int]bool, error) {
 	want := make([]int, len(ids))
 	for i, id := range ids {
@@ -263,29 +259,22 @@ func (c *Checker) getMessages(ctx context.Context, ch channel.Channel, ids []int
 	tried := map[int64]bool{}
 	var errs []error
 	for {
-		w, tc, err := c.o.Schedule.Member(ctx, ch, func(w *worker.Worker) bool { return tried[w.ID] })
-		if errors.Is(err, schedule.ErrNoWorker) {
+		var msgs []telegram.Message
+		w, err := c.o.Schedule.Background(ctx, ch, func(w *worker.Worker) bool { return tried[w.ID] },
+			func(w *worker.Worker, tc telegram.Channel) error {
+				var err error
+				msgs, err = w.Client().GetMessages(ctx, tc, want)
+				return err
+			})
+		switch {
+		case errors.Is(err, schedule.ErrNoWorker):
 			if len(errs) == 0 {
 				return nil, ErrNoWorker
 			}
 			return nil, errors.Join(errs...)
-		}
-		if err != nil {
+		case err != nil && (w == nil || ctx.Err() != nil):
 			return nil, err
-		}
-		msgs, err := w.Client().GetMessages(ctx, tc, want)
-		if f, ok := telegram.AsFloodWait(err); ok {
-			c.o.Schedule.FloodWait(w, f)
-			c.o.Log.Info("integrity check waits for Telegram", "worker", w.Name, "channel", ch.Title, "wait", f.Duration, "err", err)
-			if err := sleep(ctx, f.Duration); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
+		case err != nil:
 			errs = append(errs, fmt.Errorf("Worker %s: %w", w.Name, err))
 			tried[w.ID] = true
 			continue
