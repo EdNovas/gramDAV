@@ -172,10 +172,10 @@ func insertContent(ctx context.Context, tx pgx.Tx, l Layout) (*int64, error) {
 		return nil, fmt.Errorf("store content: %w", err)
 	}
 	var (
-		seqs, locSeqs   []int32
-		offsets, sizes  []int64
-		channels        []int64
-		messages        []int32
+		seqs, locSeqs  []int32
+		offsets, sizes []int64
+		channels       []int64
+		messages       []int32
 	)
 	for i, sl := range l.Slices {
 		seqs = append(seqs, int32(i))
