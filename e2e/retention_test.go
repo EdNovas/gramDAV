@@ -121,6 +121,27 @@ func retainedPaths(rows []map[string]string) []string {
 	return ps
 }
 
+func TestFileThatRcloneDeletesAfterAFailedOverwriteIsRestored(t *testing.T) {
+	s, _, rc := startWithStorage(t)
+	old := writeLocal(t, map[string][]byte{"a.bin": randomBytes(1, 100<<10)})
+	rc.MustRun(t, "copy", old, "alice:dir")
+	s.Telegram.Intercept(func(_ context.Context, c fake.Call) error {
+		if c.Method == fake.MethodSendDocument {
+			return &telegram.RPCError{Code: 500, Type: "INTERNAL"}
+		}
+		return nil
+	})
+
+	if _, err := rc.Run("copy", writeLocal(t, map[string][]byte{"a.bin": randomBytes(2, 120<<10)}), "alice:dir"); err == nil {
+		t.Fatal("rclone copy succeeded although Telegram refused every upload")
+	}
+
+	// rclone deletes a file whose overwrite failed; gramDAV does as told.
+	assertPaths(t, lsjson(t, rc, "alice:dir"))
+	restore(t, s, retainedAt(t, s, "/dir/a.bin")["ID"])
+	rc.MustRun(t, "check", "--download", old, "alice:dir")
+}
+
 func TestOverwrittenContentIsRestoredElsewhereOrOverTheFileOnlyWhenAsked(t *testing.T) {
 	s, alice, rc := startWithStorage(t)
 	path := davPath("alice", "a.txt")
