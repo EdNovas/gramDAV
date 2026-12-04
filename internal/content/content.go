@@ -37,7 +37,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -141,23 +140,6 @@ func New(ctx context.Context, o Options) (*Store, error) {
 func (s *Store) Close() {
 	s.stop()
 	s.wg.Wait()
-}
-
-// pickWorker returns a Worker that is a member of c, chosen at random, and c
-// as it sees it.
-//
-// TODO(06): scheduling replaces this.
-func (s *Store) pickWorker(c channel.Channel) (*worker.Worker, error) {
-	var members []*worker.Worker
-	for _, w := range s.o.Schedule.Workers() {
-		if _, ok := c.For(w.ID); ok {
-			members = append(members, w)
-		}
-	}
-	if len(members) == 0 {
-		return nil, ErrNoWorker
-	}
-	return members[rand.IntN(len(members))], nil
 }
 
 // usable reports whether some connected Worker can write to c.

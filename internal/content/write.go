@@ -296,19 +296,23 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// deleteMessageIDs deletes the messages ids from ch with a member Worker.
+// deleteMessageIDs deletes the messages ids from ch with a member Worker
+// that is not flood-waited. A flood wait it runs into is reported to the
+// scheduler and returned: the caller tries again later.
 func (s *Store) deleteMessageIDs(ctx context.Context, ch channel.Channel, ids []int) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	w, err := s.pickWorker(ch)
+	w, tc, err := s.o.Schedule.Member(ctx, ch, nil)
 	if err != nil {
 		return err
 	}
-	tc, _ := ch.For(w.ID)
 	for len(ids) > 0 {
 		batch := ids[:min(len(ids), telegram.MaxMessagesPerCall)]
 		if err := w.Client().DeleteMessages(ctx, tc, batch); err != nil {
+			if f, ok := telegram.AsFloodWait(err); ok {
+				s.o.Schedule.FloodWait(w, f.Duration)
+			}
 			return fmt.Errorf("Worker %s: delete messages: %w", w.Name, err)
 		}
 		ids = ids[len(batch):]

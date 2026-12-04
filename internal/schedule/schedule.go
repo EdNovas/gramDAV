@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -107,6 +108,77 @@ func (s *Scheduler) FloodedUntil(w *worker.Worker) time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.stateLocked(w).floodUntil
+}
+
+// Available returns the connected Workers that are members of ch and not
+// flood-waited, ordered by name.
+func (s *Scheduler) Available(ch channel.Channel) []*worker.Worker {
+	m := members(s.o.Workers(), ch)
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.DeleteFunc(m, func(w *worker.Worker) bool { return s.stateLocked(w).floodUntil.After(now) })
+}
+
+// Read returns a Worker to read from ch with, and ch as it sees it: one of
+// Available, at random. When every member is flood-waited it fails with an
+// error wrapping a *telegram.FloodWaitError that lasts until the first
+// one's wait ends; without a connected member, with ErrNoWorker.
+func (s *Scheduler) Read(ch channel.Channel) (*worker.Worker, telegram.Channel, error) {
+	if free := s.Available(ch); len(free) > 0 {
+		w := free[rand.IntN(len(free))]
+		tc, _ := ch.For(w.ID)
+		return w, tc, nil
+	}
+	m := members(s.o.Workers(), ch)
+	if len(m) == 0 {
+		return nil, telegram.Channel{}, ErrNoWorker
+	}
+	var first time.Time
+	for _, w := range m {
+		if until := s.FloodedUntil(w); first.IsZero() || until.Before(first) {
+			first = until
+		}
+	}
+	return nil, telegram.Channel{}, fmt.Errorf("every Worker that can read storage channel %q waits for Telegram: %w",
+		ch.Title, &telegram.FloodWaitError{Duration: max(time.Until(first), time.Second)})
+}
+
+// Member returns the first Worker by name that is a member of ch, is not
+// flood-waited and that skip (if not nil) does not reject, and ch as it
+// sees it; for background jobs, such as deleting messages. While every
+// such Worker is flood-waited it waits, until ctx ends. Without one
+// connected it fails with ErrNoWorker.
+func (s *Scheduler) Member(ctx context.Context, ch channel.Channel, skip func(*worker.Worker) bool) (*worker.Worker, telegram.Channel, error) {
+	for {
+		m := members(s.o.Workers(), ch)
+		if skip != nil {
+			m = slices.DeleteFunc(m, skip)
+		}
+		if len(m) == 0 {
+			return nil, telegram.Channel{}, ErrNoWorker
+		}
+		now := time.Now()
+		wake := pollInterval
+		s.mu.Lock()
+		for _, w := range m {
+			until := s.stateLocked(w).floodUntil
+			if !until.After(now) {
+				s.mu.Unlock()
+				tc, _ := ch.For(w.ID)
+				return w, tc, nil
+			}
+			wake = min(wake, until.Sub(now))
+		}
+		s.mu.Unlock()
+		t := time.NewTimer(wake)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return nil, telegram.Channel{}, ctx.Err()
+		}
+	}
 }
 
 // Slot is a Worker's turn to upload one slice to a storage channel. Release

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"sort"
+	"time"
 
 	"gramdav/internal/channel"
 	"gramdav/internal/encryption"
@@ -240,6 +242,7 @@ func (f *File) getFileAt(ctx context.Context, loc tree.Location, off int64) ([]b
 			continue
 		}
 		if err != nil {
+			f.s.floodWaited(w, err)
 			return nil, fmt.Errorf("Worker %s: read message %d of channel %q: %w", w.Name, loc.MessageID, f.channels[loc.ChannelID].Title, err)
 		}
 		return data, nil
@@ -247,22 +250,38 @@ func (f *File) getFileAt(ctx context.Context, loc tree.Location, off int64) ([]b
 }
 
 // reader returns the Worker that reads channel id, and the channel as it
-// sees it.
+// sees it. The scheduler picks it on first use, and again once it is
+// flood-waited: a flood-waited Worker gets no reads (the documents it
+// fetched are then forgotten, as they are its own).
+//
+// TODO(07): switch Workers when a read hits a flood wait, multi-Worker
+// reads.
 func (f *File) reader(id int64) (*worker.Worker, telegram.Channel, error) {
 	c, ok := f.channels[id]
 	if !ok {
 		return nil, telegram.Channel{}, fmt.Errorf("storage channel %d is unknown", id)
 	}
+	if w := f.readers[id]; w != nil && time.Now().Before(f.s.o.Schedule.FloodedUntil(w)) {
+		delete(f.readers, id)
+		maps.DeleteFunc(f.docs, func(loc tree.Location, _ telegram.Document) bool { return loc.ChannelID == id })
+	}
 	w := f.readers[id]
 	if w == nil {
 		var err error
-		if w, err = f.s.pickWorker(c); err != nil {
+		if w, _, err = f.s.o.Schedule.Read(c); err != nil {
 			return nil, telegram.Channel{}, err
 		}
 		f.readers[id] = w
 	}
 	tc, _ := c.For(w.ID)
 	return w, tc, nil
+}
+
+// floodWaited tells the scheduler when err is a flood wait of w's.
+func (s *Store) floodWaited(w *worker.Worker, err error) {
+	if f, ok := telegram.AsFloodWait(err); ok {
+		s.o.Schedule.FloodWait(w, f.Duration)
+	}
 }
 
 // markLost records that the message at loc is gone, which makes its file
@@ -283,6 +302,7 @@ func (f *File) document(ctx context.Context, w *worker.Worker, tc telegram.Chann
 	}
 	msgs, err := w.Client().GetMessages(ctx, tc, []int{loc.MessageID})
 	if err != nil {
+		f.s.floodWaited(w, err)
 		return telegram.Document{}, fmt.Errorf("Worker %s: fetch message %d of channel %q: %w", w.Name, loc.MessageID, f.channels[loc.ChannelID].Title, err)
 	}
 	if len(msgs) != 1 || msgs[0].Document == nil {

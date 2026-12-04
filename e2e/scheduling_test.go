@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"gramdav/internal/config"
 	"gramdav/internal/gramdavtest"
 	"gramdav/internal/telegram"
 	"gramdav/internal/telegram/fake"
@@ -110,13 +111,13 @@ func logCalls(s *gramdavtest.Server, flood func(fake.Call) error) *callLog {
 	return l
 }
 
-// by returns the calls phone made from from on.
+// by returns the calls phone made after from.
 func (l *callLog) by(phone string, from time.Time) []call {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var cs []call
 	for _, c := range l.calls {
-		if c.phone == phone && !c.at.Before(from) {
+		if c.phone == phone && c.at.After(from) {
 			cs = append(cs, c)
 		}
 	}
@@ -162,10 +163,74 @@ func TestAnUploadWaitsOutAShortFloodWaitWithTheSameWorkerWhichMakesNoRequestsMea
 	}
 	phone, at := flood.phone.Load().(string), flood.at.Load().(time.Time)
 	after := calls.by(phone, at)
-	if len(after) < 2 {
-		t.Fatalf("the flooded Worker made %d calls after the flood wait began, want it to go on uploading", len(after)-1)
+	if len(after) == 0 {
+		t.Fatal("the flooded Worker made no calls after the flood wait began, want it to go on uploading")
 	}
-	if next := after[1]; next.at.Sub(at) < wait {
+	if next := after[0]; next.at.Sub(at) < wait {
 		t.Errorf("the flooded Worker called %s %v after the flood wait began, before the %v were over", next.method, next.at.Sub(at), wait)
+	}
+}
+
+// otherWorker is the Worker of w1 and w2 that is not behind phone.
+func otherWorker(s *gramdavtest.Server, phone string) string {
+	if s.Phone("w1") == phone {
+		return "w2"
+	}
+	return "w1"
+}
+
+func TestALongFloodWaitMakesAnotherWorkerSendTheSliceAgainFromTheSpoolAtOnce(t *testing.T) {
+	s, _, rc := startWithStorage(t, withSliceSize(testSliceSize))
+	flood := &floodOnce{n: 20, flood: &telegram.FloodWaitError{Duration: 10 * time.Minute, Premium: true}}
+	calls := logCalls(s, flood.intercept)
+	local := writeLocal(t, map[string][]byte{"big.bin": randomBytes(1, chunkedSize)})
+
+	rc.MustRun(t, "copy", local, "alice:media")
+
+	rc.MustRun(t, "check", "--download", local, "alice:media")
+	if got, want := messageCount(s), slicesOf(chunkedSize); got != want {
+		t.Errorf("storage channels hold %d messages, want one per slice, none twice and no orphan: %d", got, want)
+	}
+	phone, at := flood.phone.Load().(string), flood.at.Load().(time.Time)
+	if after := calls.by(phone, at); len(after) != 0 {
+		t.Errorf("the Worker flooded for 10 minutes made %d more calls since, want none", len(after))
+	}
+	if got := calls.by(s.Phone(otherWorker(s, phone)), at); len(got) == 0 {
+		t.Error("the other Worker made no calls after the flood wait began, want it to take over the upload")
+	}
+}
+
+func TestAWorkerWithSmallerSlicesThatTakesOverCutsTheSpooledSliceSmaller(t *testing.T) {
+	const bigSlices, smallSlices = 3 * testSliceSize, testSliceSize
+	s, _, rc := startWithStorage(t, gramdavtest.WithConfig(func(c *config.Config) {
+		c.Worker.SliceSize = smallSlices
+		c.Workers = map[string]config.WorkerOverride{"w1": {SliceSize: bigSlices}}
+	}))
+	// Each 8.1 MB slice of w1 is 16 parts and a message: the 20th upload
+	// call is in w1's second slice, if w1 has it.
+	flood := &floodOnce{n: 20,flood: &telegram.FloodWaitError{Duration: 10 * time.Minute, Premium: true}}
+	logCalls(s, flood.intercept)
+	local := writeLocal(t, map[string][]byte{"big.bin": randomBytes(1, chunkedSize)})
+
+	rc.MustRun(t, "copy", local, "alice:media")
+
+	rc.MustRun(t, "check", "--download", local, "alice:media")
+	if phone := flood.phone.Load().(string); phone != s.Phone("w1") {
+		t.Fatalf("the flood wait hit %s, want w1, which has the larger slices", otherWorker(s, phone))
+	}
+	// The spool cuts slices of w1's size; w2's pieces are a third of that.
+	spooled := (chunkedSize + 3*testSliceBytes - 1) / (3 * testSliceBytes)
+	var big, small int
+	for _, m := range storedMessages(s) {
+		switch {
+		case len(m) > smallSlices:
+			big++
+		default:
+			small++
+		}
+	}
+	if big < 1 || small <= spooled-big || big+small >= 3*spooled {
+		t.Errorf("storage channels hold %d messages larger than w2's slices and %d smaller, want w1's slices before the flood wait and the rest of the %d spooled slices cut in three by w2",
+			big, small, spooled)
 	}
 }
