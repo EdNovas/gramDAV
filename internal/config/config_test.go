@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"gramdav/internal/config"
 )
@@ -116,6 +117,43 @@ func TestRelativeMasterKeyPathIsResolvedAgainstConfigDirectory(t *testing.T) {
 	}
 	if !filepath.IsAbs(cfg.MasterKeyFile) || !strings.HasSuffix(cfg.MasterKeyFile, filepath.Join("keys", "master.key")) {
 		t.Errorf("master key path = %q, want an absolute path ending in keys/master.key", cfg.MasterKeyFile)
+	}
+}
+
+func TestIntegrityCheckIntervalDefaultsToThirtyDaysAndTakesDurations(t *testing.T) {
+	cfg, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Integrity.Interval.Duration(); got != 30*24*time.Hour {
+		t.Errorf("integrity interval without config = %v, want 30 days", got)
+	}
+	example, err := config.Load("../../gramdav.example.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := example.Integrity.Interval.Duration(); got != 30*24*time.Hour {
+		t.Errorf("example integrity interval = %v, want 30 days", got)
+	}
+	for in, want := range map[string]time.Duration{
+		`"7d"`:    7 * 24 * time.Hour,
+		`"1.5d"`:  36 * time.Hour,
+		`"12h"`:   12 * time.Hour,
+		`"1h30m"`: 90 * time.Minute,
+	} {
+		cfg, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n[integrity]\ninterval = "+in+"\n")
+		if err != nil {
+			t.Errorf("interval = %s: %v", in, err)
+			continue
+		}
+		if got := cfg.Integrity.Interval.Duration(); got != want {
+			t.Errorf("interval = %s parsed as %v, want %v", in, got, want)
+		}
+	}
+	for _, in := range []string{`"0"`, `"0d"`, `"-1h"`, `"monthly"`, `"30"`} {
+		if _, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n[integrity]\ninterval = "+in+"\n"); err == nil {
+			t.Errorf("interval = %s was accepted", in)
+		}
 	}
 }
 

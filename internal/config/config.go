@@ -32,7 +32,15 @@ type Config struct {
 	// them for it.
 	Worker Worker `toml:"worker"`
 	// Workers overrides settings for single Workers, by Worker name.
-	Workers map[string]WorkerOverride `toml:"workers"`
+	Workers   map[string]WorkerOverride `toml:"workers"`
+	Integrity Integrity                 `toml:"integrity"`
+}
+
+// Integrity is the [integrity] section: the integrity check.
+type Integrity struct {
+	// Interval is how often serve checks that every slice message is still
+	// in its storage channel.
+	Interval Duration `toml:"interval"`
 }
 
 // Telegram is the [telegram] section: the API credentials from
@@ -103,6 +111,8 @@ func Default() Config {
 		WebDAV:   WebDAV{MaxPutSize: 64 << 20},
 		Channels: Channels{MaxMessages: 500_000},
 		Worker:   Worker{SliceSize: 1 << 30},
+
+		Integrity: Integrity{Interval: Duration(30 * day)},
 	}
 }
 
@@ -171,6 +181,9 @@ func (c Config) validate() error {
 		if o.SliceSize < 0 {
 			errs = append(errs, fmt.Errorf("workers.%s.slice_size must not be negative", name))
 		}
+	}
+	if c.Integrity.Interval <= 0 {
+		errs = append(errs, errors.New("integrity.interval must be positive"))
 	}
 	return errors.Join(errs...)
 }

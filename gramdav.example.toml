@@ -51,3 +51,10 @@ slice_size = "1 GiB"
 # Overrides for the Worker named premium-worker.
 [workers.premium-worker]
 slice_size = "3000 MiB"
+
+[integrity]
+# How often serve checks that every slice message is still in its storage
+# channel (`gramdav check` runs a check at once). A slice whose message is
+# gone is lost, and its file is damaged: `gramdav damaged` lists those, and
+# reading them fails. Written as days ("30d") or as a duration ("12h").
+interval = "30d"
