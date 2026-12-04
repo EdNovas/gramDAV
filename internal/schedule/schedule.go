@@ -91,6 +91,7 @@ type Scheduler struct {
 // state is what the Scheduler knows of one Worker.
 type state struct {
 	uploading int // slices being uploaded
+	reading   int // read streams served
 	// floodUntil is when the Worker's last flood wait ends.
 	floodUntil time.Time
 	// uploaded is how many bytes the Worker uploaded on day.

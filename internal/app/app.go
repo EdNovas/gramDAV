@@ -171,6 +171,7 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		SpoolDir:           cfg.Upload.SpoolDir,
 		RepeatedMoveWindow: time.Duration(cfg.Upload.RepeatedMoveWindow),
 		IdleTimeout:        time.Duration(cfg.Upload.IdleTimeout),
+		ReadAhead:          cfg.Read.ReadAhead,
 		ResendAfter:        time.Duration(cfg.Read.ResendAfter),
 		Now:                opts.Now,
 		Log:                log,

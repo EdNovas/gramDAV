@@ -61,6 +61,71 @@ func timedGet(t *testing.T, s *gramdavtest.Server, cred gramdavtest.Credential, 
 	}
 }
 
+// blockRequests watches block requests (GetFile): each is held up by hold
+// (latency, say), and blockRequests records how many each account had in
+// flight at once.
+type blockRequests struct {
+	mu   sync.Mutex
+	now  map[string]int
+	peak map[string]int // most in flight at once, per phone
+}
+
+func watchBlockRequests(s *gramdavtest.Server, hold func(context.Context) error) *blockRequests {
+	b := &blockRequests{now: map[string]int{}, peak: map[string]int{}}
+	s.Telegram.Intercept(func(ctx context.Context, c fake.Call) error {
+		if c.Method != fake.MethodGetFile {
+			return nil
+		}
+		b.mu.Lock()
+		b.now[c.Phone]++
+		b.peak[c.Phone] = max(b.peak[c.Phone], b.now[c.Phone])
+		b.mu.Unlock()
+		defer func() {
+			b.mu.Lock()
+			b.now[c.Phone]--
+			b.mu.Unlock()
+		}()
+		return hold(ctx)
+	})
+	return b
+}
+
+// latency holds a request up for d, or until it is cancelled.
+func latency(d time.Duration) func(context.Context) error {
+	return func(ctx context.Context) error {
+		select {
+		case <-time.After(d):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// phones returns the accounts that have block requests in flight now.
+func (b *blockRequests) phones() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var ps []string
+	for p, n := range b.now {
+		if n > 0 {
+			ps = append(ps, p)
+		}
+	}
+	return ps
+}
+
+// inFlight is the number of block requests in flight now.
+func (b *blockRequests) inFlight() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := 0
+	for _, k := range b.now {
+		n += k
+	}
+	return n
+}
+
 // slowEveryNth makes every nth block request (GetFile) take d, as about one
 // in ten does on Telegram (prototype-results.md: 18–31 s at worst).
 func slowEveryNth(s *gramdavtest.Server, n int64, d time.Duration) {
@@ -256,5 +321,115 @@ func TestRcloneReadsAFileToTheEndAfterEveryWorkerWasFloodWaitedTooLongMidway(t *
 	}
 	if gets.Load() < 2 {
 		t.Errorf("rclone sent %d GETs, want the first broken off and the file read again", gets.Load())
+	}
+}
+
+func TestEachWorkerServesAtMostItsReadStreamsAtOnceAndFurtherReadsQueue(t *testing.T) {
+	// One stream per Worker, one block at a time per stream: a Worker
+	// serving two streams would have two block requests in flight.
+	s, alice, _ := startWithStorage(t,
+		gramdavtest.WithConfig(func(c *config.Config) { c.Worker.ReadStreams = 1 }),
+		withRead(func(r *config.Read) { r.ReadAhead = 1 }))
+	data := randomBytes(7, 5<<20)
+	path := davPath("alice", "film.mkv")
+	expectStatus(t, s.Do(t, "PUT", path, &alice, nil, string(data)), http.StatusCreated, "PUT")
+	blocks := watchBlockRequests(s, latency(100*time.Millisecond))
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			if status, body, err := get(t, s, alice, path, nil); status != http.StatusOK || err != nil || !bytes.Equal(body, data) {
+				t.Errorf("GET: status %d, %d bytes (equal to those written: %v), read error %v; want 200 and the file",
+					status, len(body), bytes.Equal(body, data), err)
+			}
+		})
+	}
+	wg.Wait()
+
+	blocks.mu.Lock()
+	defer blocks.mu.Unlock()
+	for _, w := range []string{"w1", "w2"} {
+		if got := blocks.peak[s.Phone(w)]; got != 1 {
+			t.Errorf("Worker %s had up to %d block requests in flight, want 1: one read stream", w, got)
+		}
+	}
+}
+
+func TestAReadThatFindsEveryWorkerServingItsReadStreamsGets503AfterWaiting(t *testing.T) {
+	// Spec: a new read stream waits up to 4 minutes; this test waits 0.5 s.
+	const wait = 500 * time.Millisecond
+	s, alice, _ := startWithStorage(t, gramdavtest.WithClientWait(wait),
+		gramdavtest.WithConfig(func(c *config.Config) { c.Worker.ReadStreams = 1 }))
+	data := randomBytes(8, 3<<20)
+	path := davPath("alice", "film.mkv")
+	expectStatus(t, s.Do(t, "PUT", path, &alice, nil, string(data)), http.StatusCreated, "PUT")
+	// Block requests take until the test lets them go.
+	release := make(chan struct{})
+	blocks := watchBlockRequests(s, func(ctx context.Context) error {
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			if status, body, err := get(t, s, alice, path, nil); status != http.StatusOK || err != nil || !bytes.Equal(body, data) {
+				t.Errorf("a GET that got a Worker: status %d, %d bytes, read error %v; want 200 and the file", status, len(body), err)
+			}
+		})
+	}
+	eventually(t, "each Worker serves a read", func() bool { return len(blocks.phones()) == 2 })
+
+	start := time.Now()
+	resp := s.Do(t, "GET", path, &alice, nil, "")
+
+	expectStatus(t, resp, http.StatusServiceUnavailable, "GET while every Worker serves a read")
+	if took := time.Since(start); took < wait {
+		t.Errorf("the GET was answered after %v, want it to wait %v for a Worker first", took, wait)
+	}
+	close(release)
+	wg.Wait()
+}
+
+func TestAClientThatGoesAwayMidReadLeavesNoBlockRequestInFlightAndFreesItsWorker(t *testing.T) {
+	s := gramdavtest.Start(t, gramdavtest.WithWorkers("w1"), gramdavtest.WithClientWait(500*time.Millisecond),
+		gramdavtest.WithConfig(func(c *config.Config) { c.Worker.ReadStreams = 1 }))
+	alice := s.AddCredential(t, "alice", false)
+	data := randomBytes(9, 40<<20)
+	path := davPath("alice", "film.mkv")
+	expectStatus(t, s.Do(t, "PUT", path, &alice, nil, string(data)), http.StatusCreated, "PUT")
+	// Once slow is set, block requests take a minute.
+	var slow atomic.Bool
+	blocks := watchBlockRequests(s, func(ctx context.Context) error {
+		if !slow.Load() {
+			return nil
+		}
+		return latency(time.Minute)(ctx)
+	})
+	req, err := http.NewRequest("GET", s.URL+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.SetBasicAuth(alice.Name, alice.Password)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(resp.Body, make([]byte, 64<<10)); err != nil {
+		t.Fatal(err)
+	}
+	slow.Store(true)
+	go io.Copy(io.Discard, resp.Body) // reads on until the read waits for Telegram
+	eventually(t, "the read waits for slow block requests", func() bool { return len(blocks.phones()) == 1 })
+
+	resp.Body.Close() // before the end: the client goes away
+
+	eventually(t, "no block request is in flight", func() bool { return len(blocks.phones()) == 0 })
+	slow.Store(false)
+	if status, body, err := get(t, s, alice, path, nil); status != http.StatusOK || err != nil || !bytes.Equal(body, data) {
+		t.Errorf("a later GET: status %d, %d bytes, read error %v; want the Worker free and 200 with the file", status, len(body), err)
 	}
 }

@@ -51,6 +51,9 @@ type Config struct {
 
 // Read is the [read] section: how files are read back from Telegram.
 type Read struct {
+	// ReadAhead is how many 1 MiB blocks a read stream requests at once,
+	// ahead of what its client has read.
+	ReadAhead int `toml:"read_ahead"`
 	// ResendAfter is how long a block request may take before it is sent
 	// again on another connection; the first answer wins.
 	ResendAfter Duration `toml:"resend_after"`
@@ -126,6 +129,8 @@ type Worker struct {
 	// DailyCapTimezone is the time zone (IANA name, such as
 	// "Europe/Berlin") whose midnight starts a new day for DailyCap.
 	DailyCapTimezone string `toml:"daily_cap_timezone"`
+	// ReadStreams is how many read streams (GETs) a Worker serves at once.
+	ReadStreams int `toml:"read_streams"`
 }
 
 // WorkerOverride is a [workers.NAME] section. Zero values mean "as in
@@ -134,6 +139,7 @@ type WorkerOverride struct {
 	SliceSize         Size `toml:"slice_size"`
 	ConcurrentUploads int  `toml:"concurrent_uploads"`
 	DailyCap          Size `toml:"daily_cap"`
+	ReadStreams       int  `toml:"read_streams"`
 }
 
 // Channels is the [channels] section: storage channels.
@@ -176,6 +182,14 @@ func (c Config) DailyCap(worker string) Size {
 	return c.Worker.DailyCap
 }
 
+// ReadStreams is how many read streams the named Worker serves at once.
+func (c Config) ReadStreams(worker string) int {
+	if o := c.Workers[worker].ReadStreams; o > 0 {
+		return o
+	}
+	return c.Worker.ReadStreams
+}
+
 // DailyCapLocation is the time zone whose midnight starts a new day for
 // daily caps.
 func (c Config) DailyCapLocation() *time.Location {
@@ -216,8 +230,9 @@ func Default() Config {
 		HTTP:     HTTP{Listen: "127.0.0.1:8080"},
 		WebDAV:   WebDAV{MaxPutSize: 64 << 20},
 		Channels: Channels{MaxMessages: 500_000},
-		// Spec: one slice at a time, 100 GB a day, a day in UTC.
-		Worker: Worker{SliceSize: 1 << 30, ConcurrentUploads: 1, DailyCap: 100e9, DailyCapTimezone: "UTC"},
+		// Spec: one slice at a time, 100 GB a day, a day in UTC; two read
+		// streams.
+		Worker: Worker{SliceSize: 1 << 30, ConcurrentUploads: 1, DailyCap: 100e9, DailyCapTimezone: "UTC", ReadStreams: 2},
 		// Spec: deleted and overwritten content is kept for 7 days.
 		Retention: Retention{Period: Duration(7 * 24 * time.Hour)},
 
@@ -235,8 +250,9 @@ func Default() Config {
 			RepeatedMoveWindow: Duration(time.Hour),
 			IdleTimeout:        Duration(24 * time.Hour),
 		},
-		// Spec: a block request is sent again after 3 seconds.
-		Read: Read{ResendAfter: Duration(3 * time.Second)},
+		// Spec: 8 blocks ahead; a block request is sent again after 3
+		// seconds.
+		Read: Read{ReadAhead: 8, ResendAfter: Duration(3 * time.Second)},
 	}
 }
 

@@ -84,6 +84,9 @@ func (rs *ReadStream) Close() {
 	s := rs.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for _, w := range rs.held {
+		rs.letGoLocked(w)
+	}
 	rs.held, rs.closed = nil, true
 }
 
@@ -97,15 +100,26 @@ func (rs *ReadStream) usable() []*worker.Worker {
 	defer s.mu.Unlock()
 	rs.held = slices.DeleteFunc(rs.held, func(w *worker.Worker) bool {
 		gone := !slices.ContainsFunc(connected, func(c *worker.Worker) bool { return c.ID == w.ID })
-		return gone || s.stateLocked(w).floodUntil.After(now)
+		if gone || s.stateLocked(w).floodUntil.After(now) {
+			rs.letGoLocked(w)
+			return true
+		}
+		return false
 	})
 	return slices.Clone(rs.held)
 }
 
-// take adds a Worker to the stream, waiting while every member is
-// flood-waited (see ReadStream).
+// take adds a Worker to the stream: of the members of its channel that are
+// not flood-waited and serve fewer streams than their read_streams, one
+// that serves the fewest. While every member is flood-waited, it waits in
+// place (see ReadStream). While the others are all busy, it waits for one
+// to become free, at most maxWait (then ErrNoWorkerFree).
 func (rs *ReadStream) take(ctx context.Context) error {
 	s := rs.s
+	var deadline time.Time
+	if rs.maxWait > 0 {
+		deadline = time.Now().Add(rs.maxWait)
+	}
 	for {
 		m := members(s.o.Workers(), rs.ch)
 		if len(m) == 0 {
@@ -119,33 +133,70 @@ func (rs *ReadStream) take(ctx context.Context) error {
 		}
 		var free []*worker.Worker
 		var first time.Time // when the first flood wait ends
+		busy := false
 		for _, w := range m {
-			if until := s.stateLocked(w).floodUntil; until.After(now) {
-				if first.IsZero() || until.Before(first) {
-					first = until
+			st := s.stateLocked(w)
+			switch {
+			case st.floodUntil.After(now):
+				if first.IsZero() || st.floodUntil.Before(first) {
+					first = st.floodUntil
 				}
-				continue
+			case st.reading >= s.o.Config.ReadStreams(w.Name) || slices.Contains(rs.held, w):
+				busy = true
+			default:
+				free = append(free, w)
 			}
-			free = append(free, w)
 		}
 		if len(free) > 0 {
+			fewest := slices.MinFunc(free, func(a, b *worker.Worker) int {
+				return s.stateLocked(a).reading - s.stateLocked(b).reading
+			})
+			free = slices.DeleteFunc(free, func(w *worker.Worker) bool {
+				return s.stateLocked(w).reading > s.stateLocked(fewest).reading
+			})
 			w := free[rand.IntN(len(free))]
+			s.stateLocked(w).reading++
 			rs.held = append(rs.held, w)
 			s.mu.Unlock()
 			return nil
 		}
+		changed := s.changed
 		s.mu.Unlock()
-		left := first.Sub(now)
-		if left > s.o.MaxInPlaceWait {
-			return fmt.Errorf("every Worker that can read storage channel %q waits for Telegram: %w",
-				rs.ch.Title, &telegram.FloodWaitError{Duration: max(left, time.Second)})
+		var wake time.Duration
+		if busy {
+			// Wait for a stream to end, or a flood wait.
+			if !deadline.IsZero() && !now.Before(deadline) {
+				return fmt.Errorf("storage channel %q: %w", rs.ch.Title, ErrNoWorkerFree)
+			}
+			wake = pollInterval
+			if !deadline.IsZero() {
+				wake = min(wake, deadline.Sub(now))
+			}
+			if !first.IsZero() {
+				wake = min(wake, first.Sub(now))
+			}
+		} else {
+			// Every member is flood-waited.
+			wake = first.Sub(now)
+			if wake > s.o.MaxInPlaceWait {
+				return fmt.Errorf("every Worker that can read storage channel %q waits for Telegram: %w",
+					rs.ch.Title, &telegram.FloodWaitError{Duration: max(wake, time.Second)})
+			}
 		}
-		t := time.NewTimer(left)
+		t := time.NewTimer(wake)
 		select {
 		case <-t.C:
+		case <-changed:
 		case <-ctx.Done():
 			t.Stop()
 			return ctx.Err()
 		}
+		t.Stop()
 	}
+}
+
+// letGoLocked ends w's service of the stream. s.mu must be held.
+func (rs *ReadStream) letGoLocked(w *worker.Worker) {
+	rs.s.stateLocked(w).reading--
+	rs.s.broadcastLocked()
 }
