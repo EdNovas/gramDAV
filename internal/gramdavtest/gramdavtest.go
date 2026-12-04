@@ -139,9 +139,41 @@ func Start(t testing.TB, opts ...Option) *Server {
 			t.Fatalf("gramdav channel create: %v", err)
 		}
 	}
+	s.serve(t, o)
+	return s
+}
 
+// Reopen starts a second server with this server's config, master key and
+// fake Telegram, but on the database at databaseURL, which must already hold
+// gramDAV's metadata (a restored backup, for example). It does not run init.
+func (s *Server) Reopen(t testing.TB, databaseURL string) *Server {
+	t.Helper()
+	cfg := s.Config
+	cfg.Database.URL = databaseURL
+	r := &Server{
+		ConfigPath: filepath.Join(t.TempDir(), "gramdav.toml"),
+		Telegram:   s.Telegram,
+		logger:     s.logger,
+		phones:     s.phones,
+	}
+	if err := config.Write(r.ConfigPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := config.Load(r.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Config = loaded
+	r.serve(t, options{})
+	return r
+}
+
+// serve opens the app for s.Config and serves it on 127.0.0.1:0 until the
+// test ends.
+func (s *Server) serve(t testing.TB, o options) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	srv, err := app.Open(ctx, loaded, app.Options{
+	srv, err := app.Open(ctx, s.Config, app.Options{
 		Logger:        s.logger,
 		QueryTracer:   &s.statements,
 		Telegram:      s.Telegram,
@@ -168,7 +200,6 @@ func Start(t testing.TB, opts ...Option) *Server {
 		}
 		srv.Close()
 	})
-	return s
 }
 
 // CLI runs a gramdav command against this server's config and fake

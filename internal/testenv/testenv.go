@@ -6,6 +6,7 @@
 //
 //	GRAMDAV_TEST_DATABASE_URL  admin URL of a server where tests may create databases
 //	GRAMDAV_TEST_RCLONE        path to the rclone binary
+//	GRAMDAV_TEST_PG_BIN        directory with pg_dump and pg_restore, if not on PATH
 //
 // Many test processes may share one PostgreSQL server at the same time, so
 // every call to [Database] creates its own uniquely named database and drops
@@ -37,7 +38,30 @@ import (
 const (
 	DatabaseURLEnv = "GRAMDAV_TEST_DATABASE_URL"
 	RcloneEnv      = "GRAMDAV_TEST_RCLONE"
+	// PgBinEnv is the directory holding PostgreSQL's client programs
+	// (pg_dump, pg_restore) when they are not on PATH. Their major version
+	// must not be older than the test server's.
+	PgBinEnv = "GRAMDAV_TEST_PG_BIN"
 )
+
+// PgTool returns the path of a PostgreSQL client program such as pg_dump,
+// from the directory in GRAMDAV_TEST_PG_BIN or else from PATH. It skips the
+// test when the program is in neither.
+func PgTool(t testing.TB, name string) string {
+	t.Helper()
+	if dir := os.Getenv(PgBinEnv); dir != "" {
+		p := filepath.Join(dir, name)
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("%s: %v", PgBinEnv, err)
+		}
+		return p
+	}
+	p, err := exec.LookPath(name)
+	if err != nil {
+		t.Skipf("%s is not on PATH and %s is not set; set it to the directory holding PostgreSQL's client programs", name, PgBinEnv)
+	}
+	return p
+}
 
 // Database creates an empty database for this test and returns its
 // connection URL. The database is dropped when the test ends.
