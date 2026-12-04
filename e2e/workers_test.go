@@ -80,6 +80,7 @@ func TestWorkerSessionIsStoredEncryptedAndServeRefusesAnotherMasterKey(t *testin
 		t.Fatalf("stored session %q is not encrypted", session)
 	}
 
+	s.Stop(t)
 	if err := os.Remove(s.Config.MasterKeyFile); err != nil {
 		t.Fatal(err)
 	}

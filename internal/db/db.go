@@ -37,6 +37,15 @@ const (
 	// LockIntegrity is held by the integrity check that is running, so that
 	// `gramdav check` and serve's periodic check never run at once.
 	LockIntegrity int64 = 0x6772616d_00000009
+	// LockWorkers is held by every process connected to the Workers:
+	// `gramdav serve`, and the commands that connect them while serve is
+	// stopped. A Worker's Telegram session must not be used by two
+	// processes at once.
+	LockWorkers int64 = 0x6772616d_0000000a
+	// LockServe is held by `gramdav serve` while it runs, so that a command
+	// knows to hand its work to serve (or to ask the admin to stop it), and
+	// a second serve refuses to start.
+	LockServe int64 = 0x6772616d_0000000b
 )
 
 // Options tune the connection pool.

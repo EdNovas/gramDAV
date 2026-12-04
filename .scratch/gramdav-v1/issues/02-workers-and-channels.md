@@ -73,3 +73,7 @@ Blocked by: 01
 - gotd 实现没有连接过真实 Telegram（13）：登录流程、建频道、邀请入群（含已在群中时的 `USER_ALREADY_PARTICIPANT` 分支）、设管理员、`Start` 与授权失效回调的实际时机、各类错误到接口错误的映射，只有错误映射和读取上限的解析有单元测试。
 - 已知大小不超过 10 MiB 时用普通分段上传，大小未知时一律用大文件分段；Telegram 是否接受小于 10 MiB 的大文件分段上传没有实测。
 - 命令行（`channel create/sync`）与 `serve` 在两个进程里同时使用同一会话，是否会触发 `AUTH_KEY_DUPLICATED` 没有实测。
+
+**评审后修复（2026-12-04）**
+
+- 同一时间只有一个进程连接 Worker：`serve` 运行期间持有 PostgreSQL 会话级咨询锁（`db.LockWorkers`、`db.LockServe`）。`channel create/sync` 在 `serve` 运行时拒绝执行，提示先停止 `serve`；第二个 `serve` 拒绝启动；`channel` 命令运行时 `serve` 也拒绝启动。上面“命令行与 serve 同时使用同一会话”的情况不再发生，部署文档的 Worker 与频道步骤已相应修改。

@@ -91,7 +91,7 @@ pg_restore --list /mnt/backup-disk/gramdav/gramdav-20261204T120000Z.dump > /dev/
    gramdav channel list
    ```
 
-   备份之后才登录的 Worker 需要重新 `gramdav worker login NAME`，然后运行 `gramdav channel sync`（以及在需要时 `gramdav channel create`）。备份之后才建的存储频道不在数据库里，里面只有第 1 条所说的、已经丢失的文件的切片。
+   备份之后才登录的 Worker 需要重新 `gramdav worker login NAME`，然后停止 `serve`，运行 `gramdav channel sync`（以及在需要时 `gramdav channel create`），再启动 `serve`。备份之后才建的存储频道不在数据库里，里面只有第 1 条所说的、已经丢失的文件的切片。
 
 9. **刷新客户端。** rclone 挂载的目录缓存可能还显示恢复前的目录，按部署文档（[deploy.md](deploy.md) 的“刷新挂载的目录缓存”）刷新。确认一切正常后，再删除第 3 步保留的旧库。
 

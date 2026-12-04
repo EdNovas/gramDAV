@@ -14,8 +14,9 @@ import (
 	"gramdav/internal/worker"
 )
 
-// check runs `gramdav check`: one integrity check, now, with its own
-// connections to the Workers.
+// check runs `gramdav check`: one integrity check, now. While serve runs,
+// serve runs it (only one process may be connected to the Workers);
+// otherwise the command connects the Workers itself.
 func (c command) check(ctx context.Context, args []string) error {
 	fs, cfgPath := c.flagSet("check")
 	cfg, err := loadConfig(fs, cfgPath, args, 0)
@@ -27,16 +28,17 @@ func (c command) check(ctx context.Context, args []string) error {
 		return err
 	}
 	defer done()
-	m, err := worker.Open(ctx, d)
-	if err != nil {
+	var r integrity.Report
+	held, err := holdWorkers(ctx, d)
+	switch {
+	case errors.Is(err, errServing):
+		r, err = integrity.Request(ctx, cfg.Database.URL)
+	case err != nil:
 		return err
+	default:
+		defer held.Close(context.WithoutCancel(ctx))
+		r, err = checkHere(ctx, d)
 	}
-	defer m.Close()
-	sched, err := schedule.New(ctx, schedule.Options{Workers: m.Workers, Pool: d.Pool, Config: cfg, Log: d.Log})
-	if err != nil {
-		return err
-	}
-	r, err := integrity.New(integrity.Options{Pool: d.Pool, Schedule: sched, Log: d.Log}).Check(ctx)
 	if errors.Is(err, integrity.ErrRunning) {
 		return err
 	}
@@ -54,6 +56,21 @@ func (c command) check(ctx context.Context, args []string) error {
 		fmt.Fprintln(c.stderr, "list them with `gramdav damaged`")
 	}
 	return nil
+}
+
+// checkHere runs an integrity check with this process's own connections to
+// the Workers.
+func checkHere(ctx context.Context, d worker.Deps) (integrity.Report, error) {
+	m, err := worker.Open(ctx, d)
+	if err != nil {
+		return integrity.Report{}, err
+	}
+	defer m.Close()
+	sched, err := schedule.New(ctx, schedule.Options{Workers: m.Workers, Pool: d.Pool, Config: d.Config, Log: d.Log})
+	if err != nil {
+		return integrity.Report{}, err
+	}
+	return integrity.New(integrity.Options{Pool: d.Pool, Schedule: sched, Log: d.Log}).Check(ctx)
 }
 
 // damaged runs `gramdav damaged`: lists the damaged files.

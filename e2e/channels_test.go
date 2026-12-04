@@ -16,6 +16,7 @@ func TestChannelCreateGivesEachWorkerTwoChannelsWithEveryWorkerAsAdmin(t *testin
 	bob := s.Telegram.AddAccount(fake.Account{Phone: "+15550002"})
 	login(t, s, "alice", "+15550001")
 	login(t, s, "bob", "+15550002")
+	s.Stop(t)
 
 	if _, err := s.CLI(t, "channel", "create"); err != nil {
 		t.Fatalf("channel create: %v", err)
@@ -105,6 +106,7 @@ func TestChannelSyncMakesANewWorkerMemberAndAdminOfEveryChannel(t *testing.T) {
 	carol := s.Telegram.AddAccount(fake.Account{Phone: "+15550003"})
 	login(t, s, "alice", "+15550001")
 	login(t, s, "bob", "+15550002")
+	s.Stop(t)
 	if _, err := s.CLI(t, "channel", "create"); err != nil {
 		t.Fatalf("channel create: %v", err)
 	}
@@ -130,5 +132,53 @@ func TestChannelSyncMakesANewWorkerMemberAndAdminOfEveryChannel(t *testing.T) {
 	// Nothing is left to do: a second sync succeeds.
 	if _, err := s.CLI(t, "channel", "sync"); err != nil {
 		t.Errorf("second channel sync: %v", err)
+	}
+}
+
+func TestChannelCommandsAreRefusedWhileServeRunsAndRunOnceItStops(t *testing.T) {
+	s := gramdavtest.Start(t)
+	s.Telegram.AddAccount(fake.Account{Phone: "+15550001"})
+	carol := s.Telegram.AddAccount(fake.Account{Phone: "+15550003"})
+	login(t, s, "alice", "+15550001")
+
+	_, err := s.CLI(t, "channel", "create")
+
+	if err == nil || !strings.Contains(err.Error(), "stop `gramdav serve`") {
+		t.Errorf("channel create while serve runs: err = %v, want one asking to stop gramdav serve first", err)
+	}
+	if n := len(s.Telegram.Channels()); n != 0 {
+		t.Errorf("channel create while serve runs made %d channels, want none", n)
+	}
+
+	s.Stop(t)
+	if _, err := s.CLI(t, "channel", "create"); err != nil {
+		t.Fatalf("channel create with serve stopped: %v", err)
+	}
+	s.Restart(t)
+	login(t, s, "carol", "+15550003")
+
+	_, err = s.CLI(t, "channel", "sync")
+
+	if err == nil || !strings.Contains(err.Error(), "stop `gramdav serve`") {
+		t.Errorf("channel sync while serve runs: err = %v, want one asking to stop gramdav serve first", err)
+	}
+	for _, ch := range s.Telegram.Channels() {
+		if slices.Contains(ch.Admins, carol) {
+			t.Errorf("channel sync while serve runs made carol an admin of %q", ch.Title)
+		}
+	}
+}
+
+func TestASecondServeOnTheSameDatabaseIsRefused(t *testing.T) {
+	s := gramdavtest.Start(t, gramdavtest.WithWorkers("alice"))
+
+	err := s.OpenSecond(t)
+
+	if err == nil || !strings.Contains(err.Error(), "already running") {
+		t.Errorf("a second gramdav serve: err = %v, want one saying serve is already running", err)
+	}
+	s.Stop(t)
+	if err := s.OpenSecond(t); err != nil {
+		t.Errorf("gramdav serve after the first stopped: %v", err)
 	}
 }

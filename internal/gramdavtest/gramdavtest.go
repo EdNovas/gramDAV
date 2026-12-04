@@ -260,12 +260,34 @@ func (s *Server) serve(t testing.TB, addr string) {
 	}
 }
 
-// Restart stops the server and starts it again on the same address, with
-// the same database, master key and fake Telegram, as an admin restarting
-// `gramdav serve` would. changes are applied to the config file first.
+// Stop stops the server, as an admin stopping `gramdav serve` would.
+// Restart starts it again.
+func (s *Server) Stop(t testing.TB) {
+	t.Helper()
+	if s.stop != nil {
+		s.stop(t)
+	}
+}
+
+// OpenSecond opens a second server with this server's config, as a second
+// `gramdav serve` would, closes it again if it opened, and returns the error
+// it failed with.
+func (s *Server) OpenSecond(t testing.TB) error {
+	t.Helper()
+	srv, err := app.Open(context.Background(), s.Config, s.app)
+	if err == nil {
+		srv.Close()
+	}
+	return err
+}
+
+// Restart stops the server unless it is stopped and starts it again on the
+// same address, with the same database, master key and fake Telegram, as an
+// admin restarting `gramdav serve` would. changes are applied to the config
+// file first.
 func (s *Server) Restart(t testing.TB, changes ...func(*config.Config)) {
 	t.Helper()
-	s.stop(t)
+	s.Stop(t)
 	cfg := s.Config
 	for _, f := range changes {
 		f(&cfg)

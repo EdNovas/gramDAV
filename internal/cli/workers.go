@@ -11,6 +11,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"github.com/jackc/pgx/v5"
 	"golang.org/x/term"
 
 	"gramdav/internal/channel"
@@ -40,6 +41,30 @@ func (c command) workerDeps(ctx context.Context, cfg config.Config) (worker.Deps
 	}
 	d := worker.Deps{Pool: pool, Key: key, Telegram: c.app.Network(cfg), Config: cfg, Log: c.logger()}
 	return d, pool.Close, nil
+}
+
+// errServing means `gramdav serve` is running, connected to the Workers.
+var errServing = errors.New("gramdav serve is running")
+
+// holdWorkers takes db.LockWorkers for a command that connects the
+// Workers, so that neither serve nor another such command connects them
+// meanwhile: a Worker's Telegram session must not be used by two processes
+// at once. It fails with errServing while serve runs. Close the connection
+// it returns when done with the Workers.
+func holdWorkers(ctx context.Context, d worker.Deps) (*pgx.Conn, error) {
+	held, err := db.Hold(ctx, d.Config.Database.URL, db.LockWorkers)
+	if !errors.Is(err, db.ErrLocked) {
+		return held, err
+	}
+	serving, err := db.Held(ctx, d.Pool, db.LockServe)
+	switch {
+	case err != nil:
+		return nil, err
+	case serving:
+		return nil, errServing
+	default:
+		return nil, errors.New("another gramdav command is connected to the Workers; try again when it has ended")
+	}
 }
 
 func (c command) worker(ctx context.Context, args []string) error {
@@ -152,6 +177,14 @@ func (c command) channel(ctx context.Context, args []string) error {
 		return err
 	}
 	defer done()
+	held, err := holdWorkers(ctx, d)
+	if errors.Is(err, errServing) {
+		return fmt.Errorf("%w: stop `gramdav serve` first, run `gramdav channel %s`, then start serve again (a Worker's Telegram session must not be used by two processes at once)", err, sub)
+	}
+	if err != nil {
+		return err
+	}
+	defer held.Close(context.WithoutCancel(ctx))
 	m, err := worker.Open(ctx, d)
 	if err != nil {
 		return err

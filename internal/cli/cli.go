@@ -43,9 +43,10 @@ Commands:
   worker list                  list Workers with their DC, Premium, slice size,
                                upload limit and status
   channel create               create storage channels: 2 per active Worker that
-                               has fewer, then run channel sync
+                               has fewer, then run channel sync (stop serve first)
   channel sync                 make every active Worker a member and admin of
                                every storage channel; run it after adding a Worker
+                               (stop serve first)
   channel list                 list storage channels
   restore list [PATH]          list deleted and overwritten content still in its
                                retention period (only from PATH and below)
@@ -56,7 +57,8 @@ Commands:
   backup                       back the database up with pg_dump into [backup] dir,
                                then delete backups older than [backup] retention
   check                        check now that every slice message is still in its
-                               storage channel (serve also does this periodically)
+                               storage channel; a running serve does it (serve also
+                               does this periodically)
   damaged                      list damaged files: files with a lost slice
 
 Every command takes -config PATH (default $GRAMDAV_CONFIG, else ` + DefaultConfigPath + `).

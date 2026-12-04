@@ -115,6 +115,7 @@ func Migrate(ctx context.Context, cfg config.Config) ([]string, error) {
 // Server is a running gramDAV instance minus its listener.
 type Server struct {
 	pool    *pgxpool.Pool
+	held    *pgx.Conn // holds db.LockWorkers and db.LockServe
 	log     *slog.Logger
 	handler http.Handler
 	workers *worker.Manager
@@ -125,8 +126,10 @@ type Server struct {
 
 // Open loads the master key, connects to the database, applies pending
 // migrations, connects the Workers and builds the HTTP handler. It refuses
-// to start without the master key file, or when a Worker session cannot be
-// decrypted with it.
+// to start without the master key file, when a Worker session cannot be
+// decrypted with it, or when another process is connected to the Workers:
+// another serve, or a command such as `gramdav channel sync` (a Worker's
+// Telegram session must not be used by two processes at once).
 func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error) {
 	key, err := masterkey.Load(cfg.MasterKeyFile)
 	if err != nil {
@@ -145,11 +148,20 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 	for _, m := range applied {
 		log.Info("applied database migration", "migration", m)
 	}
+	held, err := holdWorkers(ctx, cfg.Database.URL, pool)
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+	release := func() {
+		held.Close(context.WithoutCancel(ctx))
+		pool.Close()
+	}
 	workers, err := worker.Open(ctx, worker.Deps{
 		Pool: pool, Key: key, Telegram: opts.Network(cfg), Config: cfg, Log: log,
 	})
 	if err != nil {
-		pool.Close()
+		release()
 		return nil, err
 	}
 	files := tree.NewStore(pool)
@@ -158,7 +170,7 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 	})
 	if err != nil {
 		workers.Close()
-		pool.Close()
+		release()
 		return nil, err
 	}
 	reads := metrics.NewReads()
@@ -182,7 +194,7 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 	})
 	if err != nil {
 		workers.Close()
-		pool.Close()
+		release()
 		return nil, err
 	}
 	refresh := opts.WorkerRefresh
@@ -207,6 +219,7 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		Pool: pool, Schedule: sched, Interval: time.Duration(cfg.Integrity.Interval), Log: log,
 	})
 	bg.Go(func() { checks.Run(runCtx) })
+	bg.Go(func() { checks.Serve(runCtx, held) })
 	dav := &webdav.Handler{
 		Tree:        files,
 		Content:     contents,
@@ -256,7 +269,25 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 	if opts.Middleware != nil {
 		handler = opts.Middleware(mux)
 	}
-	return &Server{pool: pool, log: log, handler: handler, workers: workers, content: contents, stop: stop, bg: &bg}, nil
+	return &Server{pool: pool, held: held, log: log, handler: handler, workers: workers, content: contents, stop: stop, bg: &bg}, nil
+}
+
+// holdWorkers takes the locks serve holds while it runs (db.LockWorkers,
+// db.LockServe), or tells who holds them.
+func holdWorkers(ctx context.Context, url string, pool *pgxpool.Pool) (*pgx.Conn, error) {
+	held, err := db.Hold(ctx, url, db.LockWorkers, db.LockServe)
+	if !errors.Is(err, db.ErrLocked) {
+		return held, err
+	}
+	serving, herr := db.Held(ctx, pool, db.LockServe)
+	switch {
+	case herr != nil:
+		return nil, herr
+	case serving:
+		return nil, errors.New("gramdav serve is already running on this database")
+	default:
+		return nil, errors.New("a gramdav command is connected to the Workers (`gramdav check`, `channel create` or `channel sync`); start serve when it has ended")
+	}
 }
 
 // Handler returns the HTTP handler for the WebDAV and health endpoints.
@@ -288,12 +319,14 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	return nil
 }
 
-// Close stops background work, disconnects the Workers and releases the
-// database pool. Call it after Serve returns.
+// Close stops background work, disconnects the Workers, then lets other
+// processes connect them, and releases the database pool. Call it after
+// Serve returns.
 func (s *Server) Close() {
 	s.stop()
 	s.bg.Wait()
 	s.content.Close()
 	s.workers.Close()
+	s.held.Close(context.Background())
 	s.pool.Close()
 }

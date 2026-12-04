@@ -22,7 +22,8 @@
 // [Telegram.SetUploadMaxParts] and [Telegram.ExpireFileReferences], and
 // damage stored content with [Telegram.DeleteMessage],
 // [Telegram.CorruptByte] and [Telegram.TruncateDocument], or reads of it
-// with [Telegram.ShortenReads]. To
+// with [Telegram.ShortenReads]. [Telegram.Connections] tells how many
+// clients use an account's sessions at once. To
 // extend the fake for a new test, add a method on Telegram that changes or
 // inspects state under t.mu; keep the Telegram rule it models documented
 // here.
@@ -38,6 +39,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -102,8 +104,9 @@ type Telegram struct {
 	invites      map[string]*channel // by invite hash
 	uploads      map[uploadKey]*upload
 	documents    map[int64]*document
-	refEpoch     int // bumped by ExpireFileReferences
-	shortReads   int // GetFile calls ShortenReads still shortens
+	refEpoch     int              // bumped by ExpireFileReferences
+	shortReads   int              // GetFile calls ShortenReads still shortens
+	clients      map[*client]bool // connected and not closed
 }
 
 type account struct {
@@ -126,6 +129,7 @@ func New() *Telegram {
 		invites:   map[string]*channel{},
 		uploads:   map[uploadKey]*upload{},
 		documents: map[int64]*document{},
+		clients:   map[*client]bool{},
 	}
 	rand.Read(t.secret[:])
 	return t
@@ -219,7 +223,33 @@ func (t *Telegram) Connect(ctx context.Context, s telegram.SessionStorage, o tel
 		}
 		c.authKey = string(key)
 	}
+	t.mu.Lock()
+	t.clients[c] = true
+	t.mu.Unlock()
 	return c, nil
+}
+
+// Connections returns how many clients that are connected, and not closed,
+// use a session of the account with this phone number.
+func (t *Telegram) Connections(phone string) int {
+	t.mu.Lock()
+	clients := slices.Collect(maps.Keys(t.clients))
+	t.mu.Unlock()
+	keys := make([]string, len(clients))
+	for i, c := range clients {
+		c.mu.Lock()
+		keys[i] = c.authKey
+		c.mu.Unlock()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := 0
+	for _, k := range keys {
+		if acc := t.sessions[k]; acc != nil && acc.Phone == phone {
+			n++
+		}
+	}
+	return n
 }
 
 // SessionMarker starts every session the fake stores, so that tests can tell
@@ -816,8 +846,11 @@ func (t *Telegram) ShortenReads(n int) {
 
 func (c *client) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.closed = true
+	c.mu.Unlock()
+	c.t.mu.Lock()
+	delete(c.t.clients, c)
+	c.t.mu.Unlock()
 	return nil
 }
 

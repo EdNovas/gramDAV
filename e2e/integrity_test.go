@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -324,6 +325,64 @@ func TestCheckRefusesToRunWhileAnotherCheckRuns(t *testing.T) {
 	}
 	if err := <-first; err != nil {
 		t.Errorf("the first gramdav check: %v", err)
+	}
+}
+
+func TestCheckWhileServeRunsUsesServesTelegramSessionsAndWithoutServeItsOwn(t *testing.T) {
+	s, alice, _ := startWithStorage(t)
+	gone := putFile(t, s, alice, "gone.bin", randomBytes(1, 1000))
+	putFile(t, s, alice, "kept.bin", randomBytes(2, 1000))
+	s.Telegram.DeleteMessage(gone[0].channel, gone[0].id)
+	// How many clients use each Worker's sessions while the check asks
+	// Telegram for the slice messages.
+	var mu sync.Mutex
+	sessions := map[string]int{}
+	s.Telegram.Intercept(func(_ context.Context, c fake.Call) error {
+		if c.Method == fake.MethodGetMessages {
+			mu.Lock()
+			sessions[c.Phone] = max(sessions[c.Phone], s.Telegram.Connections(c.Phone))
+			mu.Unlock()
+		}
+		return nil
+	})
+
+	out, err := s.CLI(t, "check")
+
+	if err != nil {
+		t.Fatalf("gramdav check while serve runs: %v", err)
+	}
+	if !strings.Contains(out, "checked 2 slice messages") || !strings.Contains(out, ": 1 lost") {
+		t.Errorf("gramdav check printed %q, want 2 slice messages checked and 1 lost", out)
+	}
+	expectDamaged(t, s, map[string]map[string]string{"/gone.bin": {"LOST": "1"}})
+	mu.Lock()
+	if len(sessions) == 0 {
+		t.Error("the check asked Telegram for no slice message")
+	}
+	for phone, n := range sessions {
+		if n != 1 {
+			t.Errorf("while gramdav check ran, %d clients used the sessions of Worker %s; want only serve's", n, phone)
+		}
+	}
+	clear(sessions)
+	mu.Unlock()
+
+	// Without serve, the check connects the Workers itself.
+	s.Stop(t)
+	out, err = s.CLI(t, "check")
+
+	if err != nil {
+		t.Fatalf("gramdav check while serve is stopped: %v", err)
+	}
+	if !strings.Contains(out, "checked 2 slice messages") {
+		t.Errorf("gramdav check printed %q, want 2 slice messages checked", out)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for phone, n := range sessions {
+		if n != 1 {
+			t.Errorf("while gramdav check ran without serve, %d clients used the sessions of Worker %s; want 1", n, phone)
+		}
 	}
 }
 

@@ -91,7 +91,7 @@ docker build --target binary --output type=local,dest=dist .   # 得到 dist/gra
    sudo -u gramdav gramdav init
    ```
 
-6. **Worker 和存储频道**，见下面“Worker 与存储频道”一节。也可以在启动之后再做。
+6. **Worker 和存储频道**，见下面“Worker 与存储频道”一节。也可以在启动之后再做，但建频道时要先停止服务。
 
 7. **安装并启动服务。**
 
@@ -131,7 +131,7 @@ curl -s http://127.0.0.1:8080/healthz
 - `gramdav.toml` 以只读方式挂载为 `/etc/gramdav/gramdav.toml`，路径都是容器里的路径：主密钥和暂存在 `/var/lib/gramdav`（宿主机的 `./state`），备份在 `/backups`（宿主机的 `/mnt/backup-disk/gramdav`）。其他配置项见 `gramdav.example.toml`。
 - 端口只发布在宿主机的 `127.0.0.1:8080`，由宿主机上的反向代理提供 TLS。
 - 镜像的 `HEALTHCHECK` 每 30 秒请求一次 `/healthz`，数据库连不上时变为 unhealthy。
-- 运行中的管理命令：`docker compose exec gramdav gramdav <命令>`，例如 `docker compose exec gramdav gramdav worker login alice`（交互式，需要终端）。`serve` 没在运行时用 `docker compose run --rm gramdav <命令>`。
+- 运行中的管理命令：`docker compose exec gramdav gramdav <命令>`，例如 `docker compose exec gramdav gramdav worker login alice`（交互式，需要终端）。`serve` 没在运行时用 `docker compose run --rm gramdav <命令>`。`channel create` 和 `channel sync` 只能在 `serve` 停止时运行（见下一节）：先 `docker compose stop gramdav`，再用 `docker compose run --rm gramdav channel create`，最后 `docker compose start gramdav`。
 - 主密钥在宿主机的 `deploy/docker/state/master.key`，同样要保存离线副本。
 
 ## Worker 与存储频道
@@ -144,17 +144,21 @@ curl -s http://127.0.0.1:8080/healthz
 
    按提示输入手机号、Telegram 发来的验证码和两步验证密码。验证码和密码不落盘，会话用主密钥加密后存进数据库。只能登录用户账号。
 
-2. **建存储频道。** 每个 Worker 建 2 个私有频道，所有 Worker 都加入所有频道并担任管理员：
+2. **建存储频道。** 每个 Worker 建 2 个私有频道，所有 Worker 都加入所有频道并担任管理员。`channel create` 和 `channel sync` 直接用 Worker 的 Telegram 会话，而一个会话不能同时被两个进程使用，所以 `serve` 运行时它们会拒绝执行，提示先停止 `serve`：
 
    ```sh
+   systemctl stop gramdav    # Docker：docker compose stop gramdav；serve 还没启动过时跳过
    gramdav channel create
    gramdav worker list       # DC、Premium、切片大小、上传上限、状态
    gramdav channel list      # 频道、创建者、成员、消息数、是否可写
+   systemctl start gramdav   # Docker：docker compose start gramdav
    ```
 
-3. **让 serve 用上它们。** `serve` 每 10 分钟刷新一次 Worker，新登录的 Worker 最晚 10 分钟后开始工作；想立刻生效就重启服务。
+3. **让 serve 用上它们。** `serve` 启动时连接所有 Worker。运行中的 `serve` 每 10 分钟刷新一次 Worker，`serve` 运行时登录的 Worker 最晚 10 分钟后开始工作。
 
-**新增 Worker：** 先 `gramdav worker login carol`，再运行 `gramdav channel create`。它会给 carol 建 2 个频道，并让所有 Worker 加入所有频道（等于再跑一次 `gramdav channel sync`）。只想让新 Worker 加入已有频道、不建新频道时，运行 `gramdav channel sync`。然后按新的 Worker 数调整 rclone 的 `--transfers`。
+`serve` 运行时，`serve` 本身就占用 Worker 的会话，所以同一个数据库上只能运行一个 `serve`，第二个会拒绝启动；`gramdav check` 交给运行中的 `serve` 执行，并等待它的结果。
+
+**新增 Worker：** 先 `gramdav worker login carol`（`serve` 可以在运行），再停止 `serve`，运行 `gramdav channel create`，然后启动 `serve`。`channel create` 会给 carol 建 2 个频道，并让所有 Worker 加入所有频道（等于再跑一次 `gramdav channel sync`）。只想让新 Worker 加入已有频道、不建新频道时，运行 `gramdav channel sync`，同样要先停止 `serve`。然后按新的 Worker 数调整 rclone 的 `--transfers`。
 
 **Worker 失效**（账号被封、会话被吊销）时，gramDAV 自动停用它，日志、`/healthz` 和指标 `gramdav_worker_state{state="disabled"}` 都会显示。它建的频道不再接收新文件，但其他 Worker 照常读取。账号还在时，用同一个名字重新 `gramdav worker login` 即可恢复。
 
@@ -394,7 +398,7 @@ gramdav restore -overwrite 123        # 原路径上已有文件时，替换它�
 
 ## 完整性检查
 
-`serve` 每 30 天（`[integrity] interval`）检查一遍所有切片消息是否还在。`gramdav check` 立即检查一次，`gramdav damaged` 列出受损文件。读取受损文件会返回错误，不会返回残缺数据；受损文件只能删除后从其他副本重新上传。
+`serve` 每 30 天（`[integrity] interval`）检查一遍所有切片消息是否还在。`gramdav check` 立即检查一次：`serve` 在运行时由它执行，命令等待结果；`serve` 停止时命令自己连接 Worker 检查。`gramdav damaged` 列出受损文件。读取受损文件会返回错误，不会返回残缺数据；受损文件只能删除后从其他副本重新上传。
 
 ## 监控
 

@@ -14,8 +14,10 @@
 // unmarks a message that is there after all. It checks the messages of
 // retained content too (ticket 08: restoring it must give a whole file), but
 // skips content whose purge has begun. Serve runs the check
-// periodically ([Checker.Run]); `gramdav check` runs one at once. An
-// advisory lock (db.LockIntegrity) keeps two checks from running together.
+// periodically ([Checker.Run]); `gramdav check` runs one at once, in serve
+// if it runs ([Request], [Checker.Serve]), since only one process may be
+// connected to the Workers. An advisory lock (db.LockIntegrity) keeps two
+// checks from running together.
 package integrity
 
 import (
