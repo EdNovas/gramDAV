@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -28,6 +29,8 @@ type Config struct {
 	WebDAV        WebDAV   `toml:"webdav"`
 	Telegram      Telegram `toml:"telegram"`
 	Channels      Channels `toml:"channels"`
+	// Retention is what happens to deleted and overwritten content.
+	Retention Retention `toml:"retention"`
 	// Worker holds the settings every Worker uses unless Workers overrides
 	// them for it.
 	Worker Worker `toml:"worker"`
@@ -63,6 +66,18 @@ type Channels struct {
 	// before it takes no new files.
 	MaxMessages int64 `toml:"max_messages"`
 }
+
+// Retention is the [retention] section: what happens to content after its
+// file is deleted or overwritten.
+type Retention struct {
+	// Days is the retention period: how long such content stays in its
+	// storage channel, restorable with `gramdav restore`, before it is
+	// purged.
+	Days int `toml:"days"`
+}
+
+// Period is the retention period.
+func (r Retention) Period() time.Duration { return time.Duration(r.Days) * 24 * time.Hour }
 
 // SliceSize is the configured slice size of the named Worker.
 func (c Config) SliceSize(worker string) Size {
@@ -103,6 +118,8 @@ func Default() Config {
 		WebDAV:   WebDAV{MaxPutSize: 64 << 20},
 		Channels: Channels{MaxMessages: 500_000},
 		Worker:   Worker{SliceSize: 1 << 30},
+		// Spec: deleted and overwritten content is kept for 7 days.
+		Retention: Retention{Days: 7},
 	}
 }
 
@@ -160,6 +177,9 @@ func (c Config) validate() error {
 	}
 	if c.Channels.MaxMessages <= 0 {
 		errs = append(errs, errors.New("channels.max_messages must be positive"))
+	}
+	if c.Retention.Days <= 0 {
+		errs = append(errs, errors.New("retention.days must be positive"))
 	}
 	if c.Telegram.APIID < 0 {
 		errs = append(errs, errors.New("telegram.api_id must not be negative"))

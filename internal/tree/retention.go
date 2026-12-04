@@ -100,6 +100,84 @@ func (s *Store) Restore(ctx context.Context, id int64, to Path, overwrite bool) 
 	return to, err
 }
 
+// Purging is content being purged, with the messages of its slices.
+type Purging struct {
+	ID       int64
+	Messages []Location
+}
+
+// StartPurge marks the content retired at or before cutoff as being
+// purged: from now on it cannot be restored, and Purging returns it until
+// Purged deletes it. It returns how much content it marked.
+func (s *Store) StartPurge(ctx context.Context, cutoff time.Time) (int64, error) {
+	// A restore that wins the row lock makes deleted_at NULL, and the
+	// condition is checked again on the row it leaves.
+	tag, err := s.pool.Exec(ctx, `UPDATE contents SET purging = true WHERE deleted_at <= $1 AND NOT purging`, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("start purge: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+// Purging returns up to limit contents being purged whose ID is greater
+// than after, in ID order. This includes content whose purge an earlier run
+// started and did not finish; some of its messages may be gone already.
+func (s *Store) Purging(ctx context.Context, after int64, limit int) ([]Purging, error) {
+	rows, err := s.pool.Query(ctx, `
+		WITH batch AS (SELECT id FROM contents WHERE purging AND id > $1 ORDER BY id LIMIT $2)
+		SELECT b.id, l.channel_id, l.message_id
+		FROM batch b LEFT JOIN slice_locations l ON l.content_id = b.id
+		ORDER BY b.id, l.seq, l.channel_id`, after, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list content being purged: %w", err)
+	}
+	defer rows.Close()
+	var out []Purging
+	for rows.Next() {
+		var (
+			id        int64
+			channelID *int64
+			messageID *int
+		)
+		if err := rows.Scan(&id, &channelID, &messageID); err != nil {
+			return nil, fmt.Errorf("list content being purged: %w", err)
+		}
+		if len(out) == 0 || out[len(out)-1].ID != id {
+			out = append(out, Purging{ID: id})
+		}
+		if channelID != nil {
+			p := &out[len(out)-1]
+			p.Messages = append(p.Messages, Location{ChannelID: *channelID, MessageID: *messageID})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list content being purged: %w", err)
+	}
+	return out, nil
+}
+
+// Purged deletes the records of the contents ids, which are being purged
+// and whose messages are deleted.
+func (s *Store) Purged(ctx context.Context, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		for _, table := range []string{"slice_locations", "slices"} {
+			if _, err := tx.Exec(ctx, `DELETE FROM `+table+` WHERE content_id IN
+				(SELECT id FROM contents WHERE id = ANY($1) AND purging)`, ids); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM contents WHERE id = ANY($1) AND purging`, ids)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("delete purged content: %w", err)
+	}
+	return nil
+}
+
 // mkdirAll creates the directories missing above l's path, with
 // modification time mtime, and returns the lineage including them. It fails
 // with ErrNoParent when a file is in the way.

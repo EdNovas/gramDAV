@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -153,5 +154,54 @@ func TestOverwrittenContentIsRestoredElsewhereOrOverTheFileOnlyWhenAsked(t *test
 	}
 	if want := int64(len("first") + len("second") + len("third")); about.Used != want {
 		t.Errorf("quota used = %d, want the %d bytes of the three files now in the tree", about.Used, want)
+	}
+}
+
+// retention is the default retention period.
+const retention = 7 * 24 * time.Hour
+
+// recordedMessages is the number of slice messages gramDAV records, summed
+// over `gramdav channel list`.
+func recordedMessages(t *testing.T, s *gramdavtest.Server) int {
+	t.Helper()
+	n := 0
+	for _, r := range listRows(t, s, "channel") {
+		m, err := strconv.Atoi(r["MESSAGES"])
+		if err != nil {
+			t.Fatalf("channel list: MESSAGES %q: %v", r["MESSAGES"], err)
+		}
+		n += m
+	}
+	return n
+}
+
+func TestContentIsPurgedFromChannelsAndDatabaseOnlyAfterTheRetentionPeriod(t *testing.T) {
+	s, alice, _ := startWithStorage(t, gramdavtest.WithPurgeInterval(20*time.Millisecond))
+	path := davPath("alice", "a.bin")
+	current := string(randomBytes(2, 50<<10))
+	expectStatus(t, s.Do(t, "PUT", path, &alice, nil, "overwritten"), http.StatusCreated, "PUT a.bin")
+	expectStatus(t, s.Do(t, "PUT", path, &alice, nil, current), http.StatusNoContent, "PUT a.bin again")
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "b.bin"), &alice, nil, "deleted"), http.StatusCreated, "PUT b.bin")
+	expectStatus(t, s.Do(t, "DELETE", davPath("alice", "b.bin"), &alice, nil, ""), http.StatusNoContent, "DELETE b.bin")
+
+	s.Clock.Advance(retention - time.Minute)
+	time.Sleep(300 * time.Millisecond) // many purge intervals
+
+	if n := messageCount(s); n != 3 {
+		t.Fatalf("within the retention period the channels hold %d messages, want 3", n)
+	}
+	if rows := retained(t, s); len(rows) != 2 {
+		t.Fatalf("within the retention period restore list shows %v, want 2 rows", rows)
+	}
+
+	s.Clock.Advance(2 * time.Minute)
+
+	eventually(t, "the retired content's messages are deleted", func() bool { return messageCount(s) == 1 })
+	eventually(t, "the retired content's records are deleted", func() bool { return recordedMessages(t, s) == 1 })
+	if rows := retained(t, s); len(rows) != 0 {
+		t.Errorf("after the retention period restore list shows %v, want nothing", rows)
+	}
+	if got := s.Do(t, "GET", path, &alice, nil, ""); got.Body != current {
+		t.Errorf("after the purge GET a.bin returns %d bytes that differ from its current content", len(got.Body))
 	}
 }

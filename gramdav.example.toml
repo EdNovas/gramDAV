@@ -38,6 +38,13 @@ api_hash = "0123456789abcdef0123456789abcdef"
 # messages. 500000 follows teldrive's default; Telegram publishes no limit.
 max_messages = 500000
 
+[retention]
+# Content of deleted and overwritten files stays in its storage channel for
+# this many days, restorable with `gramdav restore`, before serve deletes its
+# messages for good. This includes files rclone deletes after a failed
+# overwrite.
+days = 7
+
 [worker]
 # Settings for every Worker, unless [workers.NAME] overrides them.
 #

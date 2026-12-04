@@ -47,6 +47,8 @@ type Server struct {
 	Config config.Config
 	// Telegram is the fake Telegram the server and its command line use.
 	Telegram *fake.Telegram
+	// Clock is the server's clock; tests move it forward.
+	Clock *Clock
 
 	statements statementCounter
 	logger     *slog.Logger
@@ -63,7 +65,24 @@ type options struct {
 	configure     []func(*config.Config)
 	workerRefresh time.Duration
 	clientWait    time.Duration
+	purgeInterval time.Duration
 	workers       []string
+}
+
+// Clock is a clock that runs with the real one and that a test can move
+// forward.
+type Clock struct{ offset atomic.Int64 }
+
+// Now returns the clock's time.
+func (c *Clock) Now() time.Time { return time.Now().Add(time.Duration(c.offset.Load())) }
+
+// Advance moves the clock forward by d.
+func (c *Clock) Advance(d time.Duration) { c.offset.Add(int64(d)) }
+
+// WithPurgeInterval makes the server look for content whose retention
+// period is over every d (hourly in production).
+func WithPurgeInterval(d time.Duration) Option {
+	return func(o *options) { o.purgeInterval = d }
 }
 
 // Option changes how Start sets up the server.
@@ -117,6 +136,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 	s := &Server{
 		ConfigPath: filepath.Join(dir, "gramdav.toml"),
 		Telegram:   fake.New(),
+		Clock:      &Clock{},
 		logger:     slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelDebug})),
 		phones:     map[string]string{},
 	}
@@ -147,6 +167,8 @@ func Start(t testing.TB, opts ...Option) *Server {
 		Telegram:      s.Telegram,
 		WorkerRefresh: o.workerRefresh,
 		ClientWait:    o.clientWait,
+		Now:           s.Clock.Now,
+		PurgeInterval: o.purgeInterval,
 	})
 	if err != nil {
 		cancel()

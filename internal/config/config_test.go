@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"gramdav/internal/config"
 )
@@ -68,6 +69,33 @@ func TestPlainPutLimitAndChannelMessageCapDefaultAndCanBeSet(t *testing.T) {
 	}
 	if _, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n[channels]\nmax_messages = 0\n"); err == nil {
 		t.Error("max_messages = 0 was accepted")
+	}
+}
+
+func TestRetentionPeriodDefaultsToSevenDaysAndCanBeSet(t *testing.T) {
+	cfg, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Retention.Period(); got != 7*24*time.Hour {
+		t.Errorf("retention period without config = %v, want 7 days", got)
+	}
+	cfg, err = load(t, base+"[webdav]\nquota = \"1 TiB\"\n[retention]\ndays = 30\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Retention.Period(); got != 30*24*time.Hour {
+		t.Errorf("retention period with days = 30 is %v, want 30 days", got)
+	}
+	if _, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n[retention]\ndays = 0\n"); err == nil {
+		t.Error("retention days = 0 was accepted")
+	}
+	example, err := config.Load("../../gramdav.example.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if example.Retention.Days != 7 {
+		t.Errorf("the example config sets retention days = %d, want the default 7", example.Retention.Days)
 	}
 }
 
