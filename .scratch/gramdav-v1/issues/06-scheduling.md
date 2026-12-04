@@ -55,3 +55,39 @@ Blocked by: 05
 - spec：限速与调度
 - ADR-0006：切片边界对齐加密分段
 - `prototype-results.md`：免费账号限速、实测上传速度
+
+## Comments
+
+**实现（分支 `worktree-agent-af9d11b214049761c`）**
+
+- 调度器（新包 `internal/schedule`）：上传按切片向调度器要一个 `Slot`。候选 Worker 必须已连接、是存储频道成员、没有被限流、正在上传的切片数低于 `concurrent_uploads`。先选没达到每日上限的，再选正在上传少的，再按名字。没有空闲的 Worker 就等待。全部达到上限时仍从超限的 Worker 中选（软上限，已开始的上传继续）。
+- 限流：谁从 Telegram 收到 `FLOOD_WAIT` / `FLOOD_PREMIUM_WAIT`，谁就报告给调度器（`FloodWait`）。等待结束前，这个 Worker 拿不到新的上传切片；读取（`Read`）、保留期清理和完整性检查（`Member`）也都绕开它。不超过 4 分钟的等待原地等完：`Slot.Client()` 在每次 `SaveFilePart` / `SendDocument` 前都先等，所以同一 Worker 并行的各个 part 在等待期间都不发请求。超过 4 分钟的等待返回 `schedule.ErrFlooded`。
+- 分块上传（`content/upload.go` 的 `send`）：遇到 `ErrFlooded`、或 Worker 失效、且这一段还没发出消息时，立即改由另一个 Worker 从暂存重传同一段。失效的 Worker 记入 `Skip`。暂存切片按频道成员中最大的切片大小切；接手的 Worker 切片较小时，按加密分段边界再切小（ADR-0006）。暂存是明文，重传时重新加密，字节相同。
+- 普通 PUT（`content/write.go`）：每个切片也经调度器，等空闲 Worker 最多 `Wait`，超时返回 503（`ErrNoWorkerFree`）。短限流原地等待。长限流或 Worker 失效时，没有暂存可重传，PUT 返回 503，由 rclone 重传整个文件。
+- 每日上限：迁移 `0006_daily_usage.sql` 新增 `worker_uploads(worker_id, day, bytes)`。计数单位是 Telegram 已接受的 part 字节（失败的切片也算），释放 Slot 时写入。启动时读回当天用量。日期按 `daily_cap_timezone` 计算，时钟可注入。全部已连接的 Worker 都达到上限后，MKCOL 返回 503（`content.ErrDailyCap`，并记 Warn 日志）；已开始的上传和普通 PUT 继续，并计入用量。
+- 全部 Worker 都被限流时，分块 PUT 和 MOVE 沿用 05 的等待：最多 `Wait`，之后分别返回 503 和 423。普通 PUT 等不到 Worker 返回 503。
+- 08 的保留期清理、09 的完整性检查、05 删除放弃上传的消息，都改为经 `Schedule.Member` 选 Worker：按名字取第一个未被限流的成员。它们收到的限流会报告给调度器，然后自己等完再用同一个 Worker 重试，不分散到其他 Worker。
+- 配置 `[worker]`：`concurrent_uploads`（默认 1）、`daily_cap`（默认 "100 GB"）、`daily_cap_timezone`（默认 "UTC"，内嵌 tzdata）。前两项可在 `[worker.overrides.<名字>]` 中按 Worker 覆盖。原地等待的上限是 `app.Options.MaxInPlaceWait`（默认 4 分钟，测试用 `gramdavtest.WithMaxInPlaceWait` 缩短），不是配置项。
+- 验收各项都有自动测试（`e2e/scheduling_test.go`），使用真实 rclone v1.76.0、真实 PostgreSQL 和模拟 Telegram：
+  - 两个并发上传分别由两个 Worker 完成，每个 Worker 同时只发一个切片。
+  - 上限：时区 Asia/Shanghai、时钟拨到当地午夜前。MKCOL 返回 503、旧文件不变；普通 PUT 成功并计入用量；过了午夜 MKCOL 恢复 201。
+  - 短限流原地等待，期间该 Worker 不发任何请求。
+  - 10 分钟的 `FLOOD_PREMIUM_WAIT` 后，另一个 Worker 立即重传；`rclone check --download` 通过，消息数等于切片数（无重复、无孤儿），被限流的 Worker 之后不再收到请求。
+  - 切片较小的 Worker 接手后切成三段。
+  - 全部 Worker 都被限流时，rclone 重试后成功。
+  - 上传途中撤销一个 Worker 的会话，上传成功。
+  - 被上传限流的 Worker 不参与清理和检查。
+
+**与 issue / spec 的出入**
+
+- 普通 PUT 没有暂存。遇到长限流或 Worker 失效时，返回 503 让 rclone 重传，而不是换 Worker 续传。
+- 选择顺序是：未达上限 → 正在上传的切片少 → 名字。不按当天已上传字节数均衡。
+- 后台任务（清理、检查、删除孤儿消息）不分散到多个 Worker，自己等完限流再重试，避免把限流扩散到读取要用的 Worker。等待期间它们报告的限流会让该 Worker 暂停接收其他任务。
+- 读取：本票只做到不选被限流的 Worker，并记录读取时收到的限流。读取中途换 Worker、多 Worker 并行读取留给 07（`content/read.go` 的 TODO(07)）。
+- 限流等待按真实时间计算；每日上限的日期用注入的时钟。
+
+**无法在此验证**
+
+- 没有连接真实 Telegram（13）：真实的限流是按方法还是按账号计算，gotd 在会话失效时何时调用 OnAuthLost，都没有验证。
+- 真实账号的每日上限阈值，以及 100 GB 级别的用量，没有实测；测试用 1 MiB 的上限和很小的切片。
+- 同一个 Worker 的多个 gramDAV 进程（如 `gramdav check` 与 serve 同时运行）彼此不知道对方的限流状态，`worker_uploads` 只有 serve 写入。
