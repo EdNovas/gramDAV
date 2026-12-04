@@ -260,3 +260,39 @@ func TestMissingAndUnknownKeysAreRejected(t *testing.T) {
 		t.Errorf("config with a misspelled key: err = %v, want one naming it", err)
 	}
 }
+
+func TestUploadSettingsHaveDefaultsAndARelativeSpoolDirIsResolved(t *testing.T) {
+	cfg, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Upload.SpoolDir != "/var/lib/gramdav/spool" {
+		t.Errorf("spool_dir without config = %q, want /var/lib/gramdav/spool", cfg.Upload.SpoolDir)
+	}
+	if w, i := time.Duration(cfg.Upload.RepeatedMoveWindow), time.Duration(cfg.Upload.IdleTimeout); w != time.Hour || i != 24*time.Hour {
+		t.Errorf("repeated_move_window %v, idle_timeout %v without config; want 1h and 24h", w, i)
+	}
+
+	cfg, err = load(t, base+"[webdav]\nquota = \"1 TiB\"\n[upload]\nspool_dir = \"spool\"\nrepeated_move_window = \"90m\"\nidle_timeout = \"2d\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(cfg.Upload.SpoolDir) || filepath.Base(cfg.Upload.SpoolDir) != "spool" {
+		t.Errorf("spool_dir = %q, want an absolute path ending in spool", cfg.Upload.SpoolDir)
+	}
+	if w, i := time.Duration(cfg.Upload.RepeatedMoveWindow), time.Duration(cfg.Upload.IdleTimeout); w != 90*time.Minute || i != 48*time.Hour {
+		t.Errorf("repeated_move_window %v, idle_timeout %v; want 90m and 48h", w, i)
+	}
+	for _, bad := range []string{`spool_dir = ""`, `repeated_move_window = "0s"`, `idle_timeout = "0s"`} {
+		if _, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n[upload]\n"+bad+"\n"); err == nil {
+			t.Errorf("[upload] %s was accepted", bad)
+		}
+	}
+	example, err := config.Load("../../gramdav.example.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if example.Upload != config.Default().Upload {
+		t.Errorf("the example config sets [upload] %+v, want the defaults %+v", example.Upload, config.Default().Upload)
+	}
+}
