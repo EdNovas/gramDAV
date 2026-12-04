@@ -1,0 +1,221 @@
+// Package gramdavtest runs a real gramDAV server in-process for tests.
+//
+// [Start] creates a fresh database (see testenv), writes a config file,
+// runs `gramdav init` through the real command line, and serves the same
+// handler `gramdav serve` builds (app.Open) on 127.0.0.1:0. Tests then drive
+// it with the real rclone ([Server.Rclone]) or with raw HTTP requests
+// ([Server.Do]), and manage access credentials through the command line
+// ([Server.CLI], [Server.AddCredential]).
+//
+// Later tickets extend [Start] through options: config changes go through
+// [WithConfig]; test doubles and clocks go through app.Options, exposed by
+// adding Option fields here.
+package gramdavtest
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"gramdav/internal/app"
+	"gramdav/internal/cli"
+	"gramdav/internal/config"
+	"gramdav/internal/testenv"
+)
+
+// Server is a gramDAV instance running inside the test process.
+type Server struct {
+	// URL is the server's base URL, such as http://127.0.0.1:54321.
+	URL string
+	// ConfigPath is the config file the server was started from.
+	ConfigPath string
+	// Config is the loaded config.
+	Config config.Config
+
+	statements statementCounter
+}
+
+// Credential is an access credential with its password.
+type Credential struct {
+	Name     string
+	Password string
+}
+
+type options struct {
+	configure []func(*config.Config)
+}
+
+// Option changes how Start sets up the server.
+type Option func(*options)
+
+// WithConfig lets a test change the config before the server starts.
+func WithConfig(f func(*config.Config)) Option {
+	return func(o *options) { o.configure = append(o.configure, f) }
+}
+
+// DefaultQuota is the quota a test server reports unless WithConfig changes it.
+const DefaultQuota config.Size = 1 << 40
+
+// Start starts a gramDAV server for the duration of the test. It skips the
+// test when the test database is not configured.
+func Start(t testing.TB, opts ...Option) *Server {
+	t.Helper()
+	var o options
+	for _, opt := range opts {
+		opt(&o)
+	}
+	dir := t.TempDir()
+	cfg := config.Config{
+		MasterKeyFile: "master.key",
+		Database:      config.Database{URL: testenv.Database(t)},
+		HTTP:          config.HTTP{Listen: "127.0.0.1:0"},
+		WebDAV:        config.WebDAV{Quota: DefaultQuota},
+	}
+	for _, f := range o.configure {
+		f(&cfg)
+	}
+	s := &Server{ConfigPath: filepath.Join(dir, "gramdav.toml")}
+	if err := config.Write(s.ConfigPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CLI(t, "init"); err != nil {
+		t.Fatalf("gramdav init: %v", err)
+	}
+	loaded, err := config.Load(s.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Config = loaded
+
+	ctx, cancel := context.WithCancel(context.Background())
+	srv, err := app.Open(ctx, loaded, app.Options{
+		Logger:      slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelDebug})),
+		QueryTracer: &s.statements,
+	})
+	if err != nil {
+		cancel()
+		t.Fatalf("start gramdav: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		cancel()
+		srv.Close()
+		t.Fatal(err)
+	}
+	s.URL = "http://" + ln.Addr().String()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx, ln) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("gramdav serve: %v", err)
+		}
+		srv.Close()
+	})
+	return s
+}
+
+// CLI runs a gramdav command against this server's config, for example
+// s.CLI(t, "credential", "list"). It returns standard output.
+func (s *Server) CLI(t testing.TB, args ...string) (string, error) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	err := cli.Run(context.Background(), append([]string{"-config", s.ConfigPath}, args...), &stdout, &stderr)
+	if err != nil {
+		t.Logf("gramdav %s: %v\n%s", strings.Join(args, " "), err, stderr.String())
+	}
+	return stdout.String(), err
+}
+
+// AddCredential adds an access credential through `gramdav credential add`.
+func (s *Server) AddCredential(t testing.TB, name string, readOnly bool) Credential {
+	t.Helper()
+	args := []string{"credential", "add"}
+	if readOnly {
+		args = append(args, "-read-only")
+	}
+	out, err := s.CLI(t, append(args, name)...)
+	if err != nil {
+		t.Fatalf("add credential %s: %v", name, err)
+	}
+	return Credential{Name: name, Password: strings.TrimSpace(out)}
+}
+
+// FilesURL is the WebDAV endpoint URL for user, without a trailing slash.
+func (s *Server) FilesURL(user string) string {
+	return s.URL + "/dav/files/" + url.PathEscape(user)
+}
+
+// Rclone returns an rclone with one remote per credential, named after the
+// credential, so that rclone "alice:dir" addresses dir as alice.
+func (s *Server) Rclone(t testing.TB, creds ...Credential) *testenv.Rclone {
+	t.Helper()
+	rc := testenv.NewRclone(t)
+	for _, c := range creds {
+		rc.AddWebDAVRemote(t, c.Name, s.FilesURL(c.Name), c.Name, c.Password)
+	}
+	return rc
+}
+
+// Statements is the number of database statements the server has run so far.
+func (s *Server) Statements() int64 { return s.statements.n.Load() }
+
+// Response is a buffered HTTP response.
+type Response struct {
+	Status int
+	Header http.Header
+	Body   string
+}
+
+// Do sends one HTTP request to the server. target is a path such as
+// "/dav/files/alice/a.txt", sent as is. cred may be nil to send no
+// credentials. header holds extra headers.
+func (s *Server) Do(t testing.TB, method, target string, cred *Credential, header map[string]string, body string) Response {
+	t.Helper()
+	req, err := http.NewRequest(method, s.URL+target, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body == "" {
+		req.Body, req.ContentLength = http.NoBody, 0
+	}
+	if cred != nil {
+		req.SetBasicAuth(cred.Name, cred.Password)
+	}
+	for k, v := range header {
+		req.Header.Set(k, v)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	resp, err := http.DefaultClient.Do(req.WithContext(ctx))
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, target, err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("%s %s: read body: %v", method, target, err)
+	}
+	return Response{Status: resp.StatusCode, Header: resp.Header, Body: string(b)}
+}
+
+type statementCounter struct{ n atomic.Int64 }
+
+func (c *statementCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	c.n.Add(1)
+	return ctx
+}
+
+func (c *statementCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
