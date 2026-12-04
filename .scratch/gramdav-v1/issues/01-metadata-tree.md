@@ -57,3 +57,25 @@ Status: ready-for-agent
 - spec：目标、WebDAV、部署与管理、测试
 - ADR-0003、ADR-0004
 - `prototype/ncspike`：一次性代码，展示了 rclone 实际发出的请求和需要的属性
+
+## Comments
+
+**实现（分支 `worktree-agent-ae8c43f1ae413df04`）**
+
+- 模块 `gramdav` 位于仓库根目录：`cmd/gramdav`（二进制），`internal/{cli,app,config,masterkey,db,credential,tree,webdav}`，测试框架 `internal/testenv`（PostgreSQL、rclone）和 `internal/gramdavtest`（进程内启动 gramDAV），rclone 驱动的验收测试在 `e2e/`。
+- 配置为 TOML，示例和全部键见 `gramdav.example.toml`。迁移是嵌入二进制的 `internal/db/migrations/NNNN_*.sql`。
+- 测试：`GRAMDAV_TEST_DATABASE_URL=… GRAMDAV_TEST_RCLONE=… go test ./...`，未设置时跳过。验收清单中的各项都有对应测试，使用 rclone v1.76.0 和 PostgreSQL 17 通过。移动目录的测试记录的语句数为 7（认证 1 条 + 事务 6 条），2 个文件和 1000 个文件相同。
+
+**与 issue / spec 的出入**
+
+- 另外实现了 `PATCH` + `X-Recalculate-Hash: sha1`，PROPFIND 也返回 `oc:checksums`。rclone v1.76.0 的 nextcloud 模式在每次上传和每次 PROPPATCH 之后，如果拿不到 SHA-1，就用这个 PATCH 向服务端要；PATCH 失败时 `rclone touch` 直接报错。目前只有空文件，SHA-1 是常量，03 需要换成真实值。
+- 密码由 gramDAV 生成（192 位随机），只存 SHA-256。没有提供管理员自选密码。
+- `serve` 启动时自动执行未完成的迁移；另加了 `gramdav migrate` 命令（`init` 在生成密钥后迁移失败时用它补做）。
+- 状态码的取舍：路径用户名与凭据不符、只读凭据写入、MOVE 到自身或自身子目录都返回 403；`Overwrite: F` 且目标存在返回 412；父目录不存在返回 409；PROPFIND 的 Depth 为 infinity 或缺省返回 403。
+- 健康接口为 `GET /healthz`。GET/HEAD 暂返回 405（03 实现），`/dav/uploads/` 返回 501（05 实现）。
+
+**无法在此验证**
+
+- 配额已用量非零的情形：本 issue 只能创建空文件，测试只验证了已用量为 0、总量和可用量来自配置。03 应补上非零断言。
+- 百万级文件的实际耗时没有测，只验证了移动目录的语句数与文件数无关。
+- 已知竞争：删除目录的同时往其中新建条目，删除会因外键冲突返回 500，rclone 重试即可。

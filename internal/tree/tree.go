@@ -31,7 +31,6 @@ import (
 // contain "/"; the caller (the WebDAV layer) guarantees that.
 type Path []string
 
-func (p Path) parent() Path { return p[:len(p)-1] }
 func (p Path) name() string { return p[len(p)-1] }
 
 // Node is a directory or a file.
