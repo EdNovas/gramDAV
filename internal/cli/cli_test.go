@@ -91,6 +91,65 @@ func TestInitRefusesToOverwriteExistingMasterKey(t *testing.T) {
 	}
 }
 
+func TestCredentialsCanBeAddedListedAndRemoved(t *testing.T) {
+	cfg := writeConfig(t, testenv.Database(t))
+	if _, err := run(t, "init", "-config", cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	alicePassword, err := run(t, "credential", "add", "-config", cfg, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(t, "-config", cfg, "credential", "add", "-read-only", "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(alicePassword) == "" {
+		t.Error("credential add printed no password")
+	}
+	if _, err := run(t, "credential", "add", "-config", cfg, "alice"); err == nil {
+		t.Error("adding a second credential named alice succeeded")
+	}
+
+	list, err := run(t, "credential", "list", "-config", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertListed(t, list, "alice", "read-write")
+	assertListed(t, list, "viewer", "read-only")
+	if strings.Contains(list, strings.TrimSpace(alicePassword)) {
+		t.Error("credential list shows a password")
+	}
+
+	if _, err := run(t, "credential", "remove", "-config", cfg, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	list, err = run(t, "credential", "list", "-config", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertListed(t, list, "alice", "read-write")
+	if strings.Contains(list, "viewer") {
+		t.Errorf("removed credential still listed:\n%s", list)
+	}
+	if _, err := run(t, "credential", "remove", "-config", cfg, "viewer"); err == nil {
+		t.Error("removing a missing credential succeeded")
+	}
+}
+
+func assertListed(t *testing.T, list, name, access string) {
+	t.Helper()
+	for _, line := range strings.Split(list, "\n") {
+		if f := strings.Fields(line); len(f) >= 2 && f[0] == name {
+			if f[1] != access {
+				t.Errorf("%s is listed as %s, want %s", name, f[1], access)
+			}
+			return
+		}
+	}
+	t.Errorf("%s is not listed:\n%s", name, list)
+}
+
 func TestServeRefusesToStartWithoutMasterKey(t *testing.T) {
 	cfg := writeConfig(t, testenv.Database(t))
 

@@ -111,6 +111,10 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) string {
 		h.move(req)
 	case "DELETE":
 		h.delete(req)
+	case "COPY":
+		// v1 has no server-side copy (ticket 12). rclone then fails the copy
+		// rather than falling back; copying through a mount still works.
+		http.Error(w, "server-side copy is not supported", http.StatusNotImplemented)
 	default:
 		w.Header().Set("Allow", allowed)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
