@@ -25,11 +25,16 @@ package fake
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"slices"
+	"strings"
 	"sync"
 
 	"gramdav/internal/telegram"
@@ -87,6 +92,9 @@ type Telegram struct {
 	sessions     map[string]*account // by auth key
 	maxParts     [2]int              // free, premium
 	interceptors []func(context.Context, Call) error
+	secret       [8]byte             // makes access hashes unguessable
+	channels     map[int64]*channel
+	invites      map[string]*channel // by invite hash
 }
 
 type account struct {
@@ -100,12 +108,16 @@ type account struct {
 
 // New returns an empty fake Telegram.
 func New() *Telegram {
-	return &Telegram{
+	t := &Telegram{
 		nextID:   1000,
 		accounts: map[string]*account{},
 		sessions: map[string]*account{},
 		maxParts: [2]int{DefaultMaxPartsFree, DefaultMaxPartsPremium},
+		channels: map[int64]*channel{},
+		invites:  map[string]*channel{},
 	}
+	rand.Read(t.secret[:])
+	return t
 }
 
 func (t *Telegram) id() int64 {
@@ -337,20 +349,135 @@ func (c *client) Self(ctx context.Context) (telegram.Account, error) {
 
 var errTODO = errors.New("fake telegram: not implemented")
 
+// channel is a private broadcast channel.
+type channel struct {
+	id      int64
+	title   string
+	creator int64
+	// members maps user IDs to whether they are admins. The creator is.
+	members map[int64]bool
+}
+
+// ChannelInfo is a channel's state, for tests to inspect.
+type ChannelInfo struct {
+	ID      int64
+	Title   string
+	Creator int64
+	// Members and Admins are user IDs in ascending order. The creator is
+	// both.
+	Members []int64
+	Admins  []int64
+}
+
+// Channels returns every channel, in creation order.
+func (t *Telegram) Channels() []ChannelInfo {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out []ChannelInfo
+	for _, ch := range t.channels {
+		info := ChannelInfo{ID: ch.id, Title: ch.title, Creator: ch.creator}
+		for u, admin := range ch.members {
+			info.Members = append(info.Members, u)
+			if admin {
+				info.Admins = append(info.Admins, u)
+			}
+		}
+		slices.Sort(info.Members)
+		slices.Sort(info.Admins)
+		out = append(out, info)
+	}
+	slices.SortFunc(out, func(a, b ChannelInfo) int { return cmp.Compare(a.ID, b.ID) })
+	return out
+}
+
+// accessHash is the access hash user gets for the object id of the given
+// kind ('c' channel, 'd' document). Like Telegram's, it differs per user.
+func (t *Telegram) accessHash(kind byte, id, user int64) int64 {
+	h := fnv.New64a()
+	h.Write(t.secret[:])
+	binary.Write(h, binary.LittleEndian, [3]int64{int64(kind), id, user})
+	return int64(h.Sum64() >> 1)
+}
+
+// channel returns the channel ch names if acc may use it. t.mu must be held.
+func (t *Telegram) channel(acc *account, ch telegram.Channel) (*channel, error) {
+	x := t.channels[ch.ID]
+	if x == nil || ch.AccessHash != t.accessHash('c', ch.ID, acc.userID) {
+		return nil, &telegram.RPCError{Code: 400, Type: "CHANNEL_INVALID"}
+	}
+	if _, ok := x.members[acc.userID]; !ok {
+		return nil, &telegram.RPCError{Code: 406, Type: "CHANNEL_PRIVATE"}
+	}
+	return x, nil
+}
+
 func (c *client) CreateChannel(ctx context.Context, title string) (telegram.Channel, error) {
-	return telegram.Channel{}, errTODO
+	acc, err := c.begin(ctx, MethodCreateChannel)
+	if err != nil {
+		return telegram.Channel{}, err
+	}
+	defer c.t.mu.Unlock()
+	if title == "" {
+		return telegram.Channel{}, &telegram.RPCError{Code: 400, Type: "CHAT_TITLE_EMPTY"}
+	}
+	ch := &channel{id: c.t.id(), title: title, creator: acc.userID, members: map[int64]bool{acc.userID: true}}
+	c.t.channels[ch.id] = ch
+	return telegram.Channel{ID: ch.id, AccessHash: c.t.accessHash('c', ch.id, acc.userID)}, nil
 }
 
 func (c *client) ExportInvite(ctx context.Context, ch telegram.Channel) (string, error) {
-	return "", errTODO
+	acc, err := c.begin(ctx, MethodExportInvite)
+	if err != nil {
+		return "", err
+	}
+	defer c.t.mu.Unlock()
+	x, err := c.t.channel(acc, ch)
+	if err != nil {
+		return "", err
+	}
+	if !x.members[acc.userID] {
+		return "", &telegram.RPCError{Code: 400, Type: "CHAT_ADMIN_REQUIRED"}
+	}
+	hash := randomHex()
+	c.t.invites[hash] = x
+	return "https://t.me/+" + hash, nil
 }
 
 func (c *client) JoinChannel(ctx context.Context, invite string) (telegram.Channel, error) {
-	return telegram.Channel{}, errTODO
+	acc, err := c.begin(ctx, MethodJoinChannel)
+	if err != nil {
+		return telegram.Channel{}, err
+	}
+	defer c.t.mu.Unlock()
+	x := c.t.invites[invite[strings.LastIndexAny(invite, "/+")+1:]]
+	if x == nil {
+		return telegram.Channel{}, &telegram.RPCError{Code: 400, Type: "INVITE_HASH_INVALID"}
+	}
+	if _, ok := x.members[acc.userID]; !ok {
+		x.members[acc.userID] = false
+	}
+	return telegram.Channel{ID: x.id, AccessHash: c.t.accessHash('c', x.id, acc.userID)}, nil
 }
 
 func (c *client) PromoteAdmin(ctx context.Context, ch telegram.Channel, userID int64) error {
-	return errTODO
+	acc, err := c.begin(ctx, MethodPromoteAdmin)
+	if err != nil {
+		return err
+	}
+	defer c.t.mu.Unlock()
+	x, err := c.t.channel(acc, ch)
+	if err != nil {
+		return err
+	}
+	if x.creator != acc.userID {
+		// Admins we create may not add admins; only the creator can.
+		return &telegram.RPCError{Code: 400, Type: "CHAT_ADMIN_REQUIRED"}
+	}
+	if _, ok := x.members[userID]; !ok {
+		return &telegram.RPCError{Code: 400, Type: "USER_NOT_PARTICIPANT"}
+	}
+	x.members[userID] = true
+	return nil
 }
 
 func (c *client) SaveFilePart(ctx context.Context, p telegram.FilePart) error { return errTODO }

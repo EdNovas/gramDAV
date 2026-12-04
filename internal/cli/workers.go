@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/term"
 
+	"gramdav/internal/channel"
 	"gramdav/internal/config"
 	"gramdav/internal/db"
 	"gramdav/internal/masterkey"
@@ -110,7 +111,70 @@ func yesNo(b bool) string {
 }
 
 func (c command) channel(ctx context.Context, args []string) error {
-	return errors.New("channel: not implemented")
+	if len(args) == 0 {
+		return usageErrorf("channel: want create, sync or list")
+	}
+	sub, args := args[0], args[1:]
+	fs, cfgPath := c.flagSet("channel " + sub)
+	switch sub {
+	case "create", "sync":
+	case "list":
+		cfg, err := loadConfig(fs, cfgPath, args, 0)
+		if err != nil {
+			return err
+		}
+		pool, err := db.Connect(ctx, cfg.Database.URL, db.Options{})
+		if err != nil {
+			return err
+		}
+		defer pool.Close()
+		channels, err := channel.List(ctx, pool)
+		if err != nil {
+			return err
+		}
+		tw := tabwriter.NewWriter(c.stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "TITLE\tTELEGRAM ID\tCREATOR\tWRITABLE\tMEMBERS")
+		for _, ch := range channels {
+			fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\n", ch.Title, ch.TelegramID, ch.Creator, yesNo(ch.Writable), strings.Join(ch.Members, ","))
+		}
+		return tw.Flush()
+	default:
+		return usageErrorf("channel: unknown subcommand %q; want create, sync or list", sub)
+	}
+
+	cfg, err := loadConfig(fs, cfgPath, args, 0)
+	if err != nil {
+		return err
+	}
+	d, done, err := c.workerDeps(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer done()
+	m, err := worker.Open(ctx, d)
+	if err != nil {
+		return err
+	}
+	defer m.Close()
+	workers := m.Workers()
+	if len(workers) == 0 {
+		return errors.New("no active Worker is connected; log one in with `gramdav worker login NAME`")
+	}
+	if sub == "create" {
+		created, err := channel.Create(ctx, d.Pool, workers, d.Log)
+		for _, ch := range created {
+			fmt.Fprintf(c.stdout, "created storage channel %q (creator %s)\n", ch.Title, ch.Creator)
+		}
+		if len(created) == 0 && err == nil {
+			fmt.Fprintf(c.stdout, "every active Worker already has %d storage channels\n", channel.PerWorker)
+		}
+		return err
+	}
+	if err := channel.Sync(ctx, d.Pool, workers, d.Log); err != nil {
+		return err
+	}
+	fmt.Fprintln(c.stdout, "every active Worker is a member and admin of every storage channel")
+	return nil
 }
 
 // prompter asks for login details on out and reads them from in. When in is
