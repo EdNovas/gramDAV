@@ -20,6 +20,35 @@ func TestExampleConfigLoads(t *testing.T) {
 	if cfg.MasterKeyFile != "/var/lib/gramdav/master.key" || cfg.HTTP.Listen != "127.0.0.1:8080" {
 		t.Errorf("unexpected config %+v", cfg)
 	}
+	if cfg.Telegram.APIID != 12345 || cfg.Telegram.APIHash == "" {
+		t.Errorf("telegram = %+v, want the example credentials", cfg.Telegram)
+	}
+	if got := cfg.SliceSize("some-worker"); got != 1<<30 {
+		t.Errorf("default slice size = %v, want 1 GiB", got)
+	}
+	if got := cfg.SliceSize("premium-worker"); got != 3000<<20 {
+		t.Errorf("premium-worker slice size = %v, want 3000 MiB", got)
+	}
+}
+
+func TestSliceSizeDefaultsToOneGiBAndCanBeSetPerWorker(t *testing.T) {
+	cfg, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.SliceSize("alice"); got != 1<<30 {
+		t.Errorf("slice size without config = %v, want 1 GiB", got)
+	}
+	cfg, err = load(t, base+"[webdav]\nquota = \"1 TiB\"\n[worker]\nslice_size = \"512 MiB\"\n[workers.bob]\nslice_size = \"2 GiB\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, b := cfg.SliceSize("alice"), cfg.SliceSize("bob"); a != 512<<20 || b != 2<<30 {
+		t.Errorf("slice sizes alice %v, bob %v; want 512 MiB and 2 GiB", a, b)
+	}
+	if _, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n[worker]\nslice_size = \"0\"\n"); err == nil {
+		t.Error("slice_size = 0 was accepted")
+	}
 }
 
 func load(t *testing.T, text string) (config.Config, error) {

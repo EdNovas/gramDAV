@@ -22,3 +22,23 @@ listen = "127.0.0.1:8080"
 [webdav]
 # Total capacity reported to WebDAV clients (rclone about, df on a mount).
 quota = "10 TiB"
+
+[telegram]
+# API credentials from https://my.telegram.org, shared by every Worker. Needed
+# to log Workers in (`gramdav worker login NAME`) and to serve with Workers.
+api_id = 12345
+api_hash = "0123456789abcdef0123456789abcdef"
+
+[worker]
+# Settings for every Worker, unless [workers.NAME] overrides them.
+#
+# Size of the slices a Worker uploads, counted as uploaded to Telegram
+# (encryption overhead included). A Worker whose Telegram upload limit is
+# smaller (2000 MiB free, 4000 MiB Premium, read from Telegram and refreshed
+# while serving) uses its limit instead, with a warning in the log. Changing
+# it only affects new files.
+slice_size = "1 GiB"
+
+# Overrides for the Worker named premium-worker.
+[workers.premium-worker]
+slice_size = "3000 MiB"
