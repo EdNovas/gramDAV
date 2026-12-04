@@ -100,4 +100,6 @@ func splitKeywordPassword(conn string) (string, string) {
 	return strings.Join(kept, " "), password
 }
 
-func isSpace(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' }
+func isSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
+}
