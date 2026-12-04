@@ -48,3 +48,28 @@ Blocked by: 01
 - ADR-0001；ADR-0006（主密钥也保护会话）
 - `prototype/tgspike`：一次性代码，展示了 gotd 的登录、建频道、设管理员和读取上限
 - `prototype-results.md`：账号上限、`file_reference` 过期等实测结果
+
+## Comments
+
+**实现（分支 `worktree-agent-a9272f6b8cd9b4348`）**
+
+- Telegram 接口在 `internal/telegram`：`Network.Connect` 返回 `Client`，方法与 Telegram 请求一一对应（登录、`Self`、建频道、导出邀请、入群、设管理员、`SaveFilePart`、`SendDocument`、`GetMessages`、`GetFile`、`DeleteMessages`）。限流以 `*FloodWaitError{Duration, Premium}` 返回，授权失效以 `*AuthLostError` 返回并回调 `ConnectOptions.OnAuthLost`，`file_reference` 过期为 `ErrFileReferenceExpired`，接口层不做任何等待或重试。`telegram.Upload` 把流按 512 KiB 分段上传后发成文档消息，限流交给调用方的 `OnFloodWait` 决定（原地等或换 Worker，供 06 使用）。
+- 模拟实现 `internal/telegram/fake`：按账号区分的 `access_hash` 和 `file_reference`、分段与段数上限、`upload.getFile` 的对齐规则、每次最多 100 个消息 ID；可注入任意错误或延迟（`Intercept`）、吊销会话、封号、切换 Premium、缩小段数上限、让 `file_reference` 过期、删除消息。
+- 真实实现 `internal/telegram/gotd`：gotd 的薄封装，只用原始 RPC，不用会自行等待限流的 uploader/downloader。
+- `gramdav worker login|list`、`gramdav channel create|sync|list`。会话用主密钥 AES-256-GCM 加密后存入 `workers.session`；`serve` 启动时任一启用的 Worker 会话无法解密即报错退出。`serve` 启动时读取上限，之后每 10 分钟刷新一次，同时接入新登录的 Worker。授权失效时 Worker 立即停用并记录原因，它创建的频道不可写入，`worker list` 和 `/healthz` 显示原因。
+- 验收各项都有自动测试（`e2e/workers_test.go`、`e2e/channels_test.go`、`internal/telegram/telegram_test.go`），使用模拟 Telegram 和真实 PostgreSQL，`go test -race ./...` 通过。
+
+**与 issue / spec 的出入**
+
+- `go.mod` 的 go 版本升到 1.26.0（gotd v0.167.1 要求）。
+- `channel create` 只为已建频道不足 2 个的启用 Worker 补建，重复运行不会多建；建完后自动执行一次 `channel sync`。
+- 切片大小在配置文件中设置：`[worker] slice_size` 为默认值，`[workers.<名称>] slice_size` 单独覆盖。刷新间隔目前只能由测试通过 `app.Options` 调整，默认 10 分钟。
+- 登录时手机号也不回显（ticket 要求输入都不回显）。
+- 只有频道创建者能把新 Worker 设为管理员。创建者已停用时，`channel sync` 无法让新 Worker 成为它那些频道的管理员，会报错说明原因。
+- `/healthz` 在有 Worker 停用时仍返回 200，正文列出停用的 Worker 和原因；状态码如何汇总留给 11。
+
+**无法在此验证**
+
+- gotd 实现没有连接过真实 Telegram（13）：登录流程、建频道、邀请入群（含已在群中时的 `USER_ALREADY_PARTICIPANT` 分支）、设管理员、`Start` 与授权失效回调的实际时机、各类错误到接口错误的映射，只有错误映射和读取上限的解析有单元测试。
+- 已知大小不超过 10 MiB 时用普通分段上传，大小未知时一律用大文件分段；Telegram 是否接受小于 10 MiB 的大文件分段上传没有实测。
+- 命令行（`channel create/sync`）与 `serve` 在两个进程里同时使用同一会话，是否会触发 `AUTH_KEY_DUPLICATED` 没有实测。
