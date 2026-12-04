@@ -101,6 +101,8 @@ type Server struct {
 	content *content.Store
 	stop    context.CancelFunc
 	done    chan struct{}
+	// checked is closed when the periodic integrity check has stopped.
+	checked chan struct{}
 }
 
 // Open loads the master key, connects to the database, applies pending
@@ -152,6 +154,14 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		Wait:        opts.ClientWait,
 		Log:         log,
 	})
+	checks := integrity.New(integrity.Options{
+		Pool: pool, Workers: workers.Workers, Interval: cfg.Integrity.Interval.Duration(), Log: log,
+	})
+	checked := make(chan struct{})
+	go func() {
+		defer close(checked)
+		checks.Run(runCtx)
+	}()
 	dav := &webdav.Handler{
 		Tree:        files,
 		Content:     contents,
@@ -192,7 +202,7 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		}
 		fmt.Fprintf(w, "damaged files: %d\n", damaged)
 	})
-	return &Server{pool: pool, log: log, handler: mux, workers: workers, content: contents, stop: stop, done: done}, nil
+	return &Server{pool: pool, log: log, handler: mux, workers: workers, content: contents, stop: stop, done: done, checked: checked}, nil
 }
 
 // Handler returns the HTTP handler for the WebDAV and health endpoints.
@@ -229,6 +239,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 func (s *Server) Close() {
 	s.stop()
 	<-s.done
+	<-s.checked
 	s.content.Close()
 	s.workers.Close()
 	s.pool.Close()

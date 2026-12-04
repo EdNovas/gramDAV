@@ -34,7 +34,9 @@ type Options struct {
 	Pool *pgxpool.Pool
 	// Workers returns the Workers that can be used now (worker.Manager.Workers).
 	Workers func() []*worker.Worker
-	Log     *slog.Logger
+	// Interval is how often Run checks (config integrity.interval).
+	Interval time.Duration
+	Log      *slog.Logger
 }
 
 // Checker checks that every slice message still exists.
@@ -44,6 +46,71 @@ type Checker struct {
 
 // New returns a Checker.
 func New(o Options) *Checker { return &Checker{o: o} }
+
+// maxSleep bounds how long Run sleeps before it looks again when the next
+// check is due, so that it notices a first file written meanwhile.
+const maxSleep = time.Hour
+
+// Run checks every Interval until ctx ends. The next check is due Interval
+// after the last one finished, whether serve or `gramdav check` ran it, so
+// restarts do not put it off; before the first check, Interval after the
+// oldest content was written.
+func (c *Checker) Run(ctx context.Context) {
+	retry := min(c.o.Interval, 10*time.Minute)
+	for {
+		wait, err := c.untilDue(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			c.o.Log.Error("integrity check: find out when the next is due", "err", err)
+			wait = retry
+		}
+		if wait > 0 {
+			if sleep(ctx, min(wait, maxSleep)) != nil {
+				return
+			}
+			continue
+		}
+		r, err := c.Check(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		c.logReport(r, err)
+		if err != nil && sleep(ctx, retry) != nil {
+			return
+		}
+	}
+}
+
+// untilDue returns how long it is until the next check is due.
+func (c *Checker) untilDue(ctx context.Context) (time.Duration, error) {
+	var since *time.Time
+	err := c.o.Pool.QueryRow(ctx, `SELECT coalesce(
+		(SELECT max(finished_at) FROM integrity_checks),
+		(SELECT min(created_at) FROM contents))`).Scan(&since)
+	if err != nil || since == nil {
+		return c.o.Interval, err
+	}
+	return time.Until(since.Add(c.o.Interval)), nil
+}
+
+func (c *Checker) logReport(r Report, err error) {
+	switch {
+	case errors.Is(err, ErrRunning):
+		return
+	case r.Finished.IsZero():
+		c.o.Log.Error("integrity check failed", "err", err)
+		return
+	case err != nil:
+		c.o.Log.Warn("integrity check incomplete", "checked", r.Checked, "lost", r.Lost, "unchecked", r.Unchecked, "err", err)
+	default:
+		c.o.Log.Info("integrity check finished", "checked", r.Checked, "lost", r.Lost, "took", r.Finished.Sub(r.Started).Round(time.Second))
+	}
+	if r.Damaged > 0 {
+		c.o.Log.Warn("there are damaged files; `gramdav damaged` lists them", "damaged_files", r.Damaged)
+	}
+}
 
 // Report says what one check found.
 type Report struct {

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"gramdav/internal/config"
 	"gramdav/internal/gramdavtest"
 	"gramdav/internal/telegram"
 	"gramdav/internal/telegram/fake"
@@ -197,6 +198,19 @@ func TestCheckWaitsOutAFloodWaitAndFilesStayReadableMeanwhile(t *testing.T) {
 		t.Errorf("the check finished after %v, before the %v flood wait was over", d, wait)
 	}
 	expectDamaged(t, s, map[string]map[string]string{"/gone.bin": {"LOST": "1"}})
+}
+
+func TestServeChecksAgainAndAgainAtTheConfiguredInterval(t *testing.T) {
+	s, alice, _ := startWithStorage(t, gramdavtest.WithConfig(func(c *config.Config) {
+		c.Integrity.Interval = config.Duration(300 * time.Millisecond)
+	}))
+	a := putFile(t, s, alice, "a.bin", randomBytes(1, 1000))
+	b := putFile(t, s, alice, "b.bin", randomBytes(2, 1000))
+
+	s.Telegram.DeleteMessage(a[0].channel, a[0].id)
+	eventually(t, "a periodic check finds a.bin damaged", func() bool { return len(damagedRows(t, s)) == 1 })
+	s.Telegram.DeleteMessage(b[0].channel, b[0].id)
+	eventually(t, "a later periodic check finds b.bin damaged too", func() bool { return len(damagedRows(t, s)) == 2 })
 }
 
 func TestHealthReportsTheNumberOfDamagedFiles(t *testing.T) {
