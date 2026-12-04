@@ -339,3 +339,49 @@ func TestUploadSettingsHaveDefaultsAndARelativeSpoolDirIsResolved(t *testing.T) 
 		t.Errorf("the example config sets [upload] %+v, want the defaults %+v", example.Upload, config.Default().Upload)
 	}
 }
+
+func TestReadSettingsDefaultToSpecAndCanBeSetPerWorker(t *testing.T) {
+	cfg, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, c := cfg.ReadStreams("alice"), cfg.DownloadConnections("alice"); s != 2 || c != 8 {
+		t.Errorf("without config: %d read streams over %d download connections; want 2 over 8", s, c)
+	}
+	if r := cfg.Read; r.ReadAhead != 8 || time.Duration(r.ResendAfter) != 3*time.Second || r.MultiWorker {
+		t.Errorf("[read] without config = %+v; want 8 blocks ahead, resend after 3s, multi-Worker reads off", r)
+	}
+
+	cfg, err = load(t, base+"[webdav]\nquota = \"1 TiB\"\n"+
+		"[worker]\nread_streams = 3\ndownload_connections = 16\n"+
+		"[workers.bob]\nread_streams = 1\ndownload_connections = 4\n"+
+		"[read]\nread_ahead = 16\nresend_after = \"1500ms\"\nmulti_worker = true\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, c := cfg.ReadStreams("alice"), cfg.DownloadConnections("alice"); s != 3 || c != 16 {
+		t.Errorf("alice: %d read streams over %d download connections; want 3 over 16", s, c)
+	}
+	if s, c := cfg.ReadStreams("bob"), cfg.DownloadConnections("bob"); s != 1 || c != 4 {
+		t.Errorf("bob: %d read streams over %d download connections; want 1 over 4", s, c)
+	}
+	if r := cfg.Read; r.ReadAhead != 16 || time.Duration(r.ResendAfter) != 1500*time.Millisecond || !r.MultiWorker {
+		t.Errorf("[read] = %+v; want 16 blocks ahead, resend after 1.5s, multi-Worker reads on", r)
+	}
+	for _, bad := range []string{
+		"[worker]\nread_streams = 0\n", "[worker]\ndownload_connections = 0\n",
+		"[workers.bob]\nread_streams = -1\n", "[workers.bob]\ndownload_connections = -1\n",
+		"[read]\nread_ahead = 0\n", "[read]\nresend_after = \"0s\"\n",
+	} {
+		if _, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n"+bad); err == nil {
+			t.Errorf("config %q was accepted", bad)
+		}
+	}
+	example, err := config.Load("../../gramdav.example.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if example.Read != config.Default().Read {
+		t.Errorf("the example config sets [read] %+v, want the defaults %+v", example.Read, config.Default().Read)
+	}
+}

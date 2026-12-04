@@ -53,6 +53,10 @@ type ConnectOptions struct {
 	// also when no call is in flight. Calls made after it return
 	// *AuthLostError.
 	OnAuthLost func(*AuthLostError)
+	// DownloadConnections is how many connections GetFile requests go
+	// over (gotd's FilePoolSize, per data center); requests beyond them
+	// wait for one. 0 means the library's default.
+	DownloadConnections int
 }
 
 // SessionStorage keeps one account's session: the key that gives full access

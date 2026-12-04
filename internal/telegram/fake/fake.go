@@ -11,7 +11,9 @@
 //     (CHANNEL_INVALID, FILE_REFERENCE_INVALID).
 //   - Uploads must use whole PartSize parts and stay within the account's
 //     upload_max_fileparts limit (FILE_PARTS_INVALID).
-//   - GetFile checks offset and limit with telegram.CheckGetFile.
+//   - GetFile checks offset and limit with telegram.CheckGetFile. A client
+//     has telegram.ConnectOptions.DownloadConnections connections for it:
+//     further requests wait for one, as with gotd's file pool.
 //   - GetMessages and DeleteMessages take at most 100 IDs.
 //
 // Tests inject faults with [Telegram.Intercept] (flood waits, latency, any
@@ -205,6 +207,9 @@ func (t *Telegram) Connect(ctx context.Context, s telegram.SessionStorage, o tel
 		return nil, err
 	}
 	c := &client{t: t, storage: s, opts: o}
+	if o.DownloadConnections > 0 {
+		c.downloads = make(chan struct{}, o.DownloadConnections)
+	}
 	if err == nil && len(data) > 0 {
 		key, ok := bytes.CutPrefix(data, []byte(sessionPrefix))
 		if !ok {
@@ -225,6 +230,10 @@ type client struct {
 	t       *Telegram
 	storage telegram.SessionStorage
 	opts    telegram.ConnectOptions
+
+	// downloads holds a token per GetFile in flight: one per download
+	// connection. nil means as many as asked.
+	downloads chan struct{}
 
 	mu       sync.Mutex
 	authKey  string
@@ -662,6 +671,16 @@ func (c *client) GetMessages(ctx context.Context, ch telegram.Channel, ids []int
 }
 
 func (c *client) GetFile(ctx context.Context, loc telegram.Document, offset int64, limit int) ([]byte, error) {
+	// Like gotd's file pool: a request waits for a free connection and
+	// holds it until answered.
+	if c.downloads != nil {
+		select {
+		case c.downloads <- struct{}{}:
+			defer func() { <-c.downloads }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	acc, err := c.begin(ctx, MethodGetFile)
 	if err != nil {
 		return nil, err

@@ -87,10 +87,14 @@ func (f *File) Size() int64 { return f.layout.Size }
 // (before returning any of its bytes), and with Telegram's error (such as a
 // *telegram.FloodWaitError) when Telegram refuses.
 //
-// Close the Reader when done: that cancels the requests still in flight. It
-// is closed when ctx ends, too.
+// The blocks come from the Workers of a read stream (schedule.ReadStream):
+// one at a time, which the scheduler replaces at once when Telegram tells
+// it to wait, or, with Options.MultiWorkerReads, every one that can serve
+// the stream, taking turns. A new stream waits up to Options.Wait for a
+// Worker that serves fewer than its read_streams (then ErrNoWorkerFree).
 //
-// TODO(07): switch Workers on flood waits.
+// Close the Reader when done: that cancels the requests still in flight and
+// frees its Workers. It is closed when ctx ends, too.
 func (f *File) Reader(ctx context.Context, off, length int64) *Reader {
 	r := &Reader{f: f, pos: off, end: min(off+length, f.layout.Size), docs: map[docKey]*docEntry{}}
 	r.ctx, r.stop = context.WithCancel(ctx)
@@ -346,6 +350,33 @@ func (r *Reader) start(k blockKey) *fetch {
 // not been answered after Options.ResendAfter is sent again, up to
 // maxAttempts at once; the first answer wins and the others are cancelled.
 func (r *Reader) fetch(ctx context.Context, n int, k blockKey) ([]byte, error) {
+	start := time.Now()
+	var b BlockRead
+	data, err := r.fetchBlock(ctx, n, k, &b)
+	if observe := r.f.s.o.OnBlockRead; observe != nil && ctx.Err() == nil {
+		b.Took, b.Err = time.Since(start), err
+		observe(b)
+	}
+	return data, err
+}
+
+// BlockRead tells Options.OnBlockRead about one block a read fetched (or
+// failed to), for metrics.
+type BlockRead struct {
+	// Took is the time from the block's first request to its answer: the
+	// read latency of a 1 MiB block.
+	Took time.Duration
+	// Resends is how often the block was requested again because no answer
+	// came within Options.ResendAfter.
+	Resends int
+	// Switches is how often it was requested again with another Worker
+	// because Telegram told one to wait (flood wait).
+	Switches int
+	// Err is why the block could not be fetched; nil if it was.
+	Err error
+}
+
+func (r *Reader) fetchBlock(ctx context.Context, n int, k blockKey, b *BlockRead) ([]byte, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type result struct {
@@ -385,6 +416,7 @@ func (r *Reader) fetch(ctx context.Context, n int, k blockKey) ([]byte, error) {
 			if _, flood := telegram.AsFloodWait(res.err); flood {
 				// The Worker gets no reads now: send it again at once
 				// with another one, or fail if every one waits too long.
+				b.Switches++
 				if err := send(); err != nil && len(inFlight) == 0 {
 					return nil, err
 				}
@@ -394,8 +426,9 @@ func (r *Reader) fetch(ctx context.Context, n int, k blockKey) ([]byte, error) {
 				return nil, res.err
 			}
 		case <-resend.C:
-			if len(inFlight) < maxAttempts {
-				send() // on failure, wait for the requests in flight
+			// On failure, wait for the requests in flight.
+			if len(inFlight) < maxAttempts && send() == nil {
+				b.Resends++
 			}
 		case <-ctx.Done():
 			return nil, ctx.Err()

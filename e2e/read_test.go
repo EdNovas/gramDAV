@@ -380,6 +380,26 @@ func TestWithMultiWorkerReadsASlowBlockRequestIsSentAgainWithTheOtherWorker(t *t
 	}
 }
 
+func TestAWorkerFetchesBlocksOverAtMostItsDownloadConnectionsAtOnce(t *testing.T) {
+	s, alice, _ := startWithStorage(t, gramdavtest.WithConfig(func(c *config.Config) { c.Worker.DownloadConnections = 2 }))
+	data := randomBytes(12, 20<<20)
+	path := davPath("alice", "film.mkv")
+	expectStatus(t, s.Do(t, "PUT", path, &alice, nil, string(data)), http.StatusCreated, "PUT")
+	blocks := watchBlockRequests(s, latency(50*time.Millisecond))
+
+	if status, body, err := get(t, s, alice, path, nil); status != http.StatusOK || err != nil || !bytes.Equal(body, data) {
+		t.Fatalf("GET: status %d, %d bytes, read error %v; want 200 and the file", status, len(body), err)
+	}
+
+	blocks.mu.Lock()
+	defer blocks.mu.Unlock()
+	for phone, peak := range blocks.peak {
+		if peak > 2 {
+			t.Errorf("account %s had %d block requests in flight at once, want at most its 2 download connections", phone, peak)
+		}
+	}
+}
+
 func TestEachWorkerServesAtMostItsReadStreamsAtOnceAndFurtherReadsQueue(t *testing.T) {
 	// One stream per Worker, one block at a time per stream: a Worker
 	// serving two streams would have two block requests in flight.

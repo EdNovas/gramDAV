@@ -134,6 +134,9 @@ type Worker struct {
 	DailyCapTimezone string `toml:"daily_cap_timezone"`
 	// ReadStreams is how many read streams (GETs) a Worker serves at once.
 	ReadStreams int `toml:"read_streams"`
+	// DownloadConnections is how many connections a Worker downloads
+	// blocks over; block requests beyond them wait for one.
+	DownloadConnections int `toml:"download_connections"`
 }
 
 // WorkerOverride is a [workers.NAME] section. Zero values mean "as in
@@ -141,8 +144,9 @@ type Worker struct {
 type WorkerOverride struct {
 	SliceSize         Size `toml:"slice_size"`
 	ConcurrentUploads int  `toml:"concurrent_uploads"`
-	DailyCap          Size `toml:"daily_cap"`
-	ReadStreams       int  `toml:"read_streams"`
+	DailyCap            Size `toml:"daily_cap"`
+	ReadStreams         int  `toml:"read_streams"`
+	DownloadConnections int  `toml:"download_connections"`
 }
 
 // Channels is the [channels] section: storage channels.
@@ -183,6 +187,15 @@ func (c Config) DailyCap(worker string) Size {
 		return o
 	}
 	return c.Worker.DailyCap
+}
+
+// DownloadConnections is how many connections the named Worker downloads
+// blocks over.
+func (c Config) DownloadConnections(worker string) int {
+	if o := c.Workers[worker].DownloadConnections; o > 0 {
+		return o
+	}
+	return c.Worker.DownloadConnections
 }
 
 // ReadStreams is how many read streams the named Worker serves at once.
@@ -234,8 +247,9 @@ func Default() Config {
 		WebDAV:   WebDAV{MaxPutSize: 64 << 20},
 		Channels: Channels{MaxMessages: 500_000},
 		// Spec: one slice at a time, 100 GB a day, a day in UTC; two read
-		// streams.
-		Worker: Worker{SliceSize: 1 << 30, ConcurrentUploads: 1, DailyCap: 100e9, DailyCapTimezone: "UTC", ReadStreams: 2},
+		// streams over 8 download connections.
+		Worker: Worker{SliceSize: 1 << 30, ConcurrentUploads: 1, DailyCap: 100e9, DailyCapTimezone: "UTC",
+			ReadStreams: 2, DownloadConnections: 8},
 		// Spec: deleted and overwritten content is kept for 7 days.
 		Retention: Retention{Period: Duration(7 * 24 * time.Hour)},
 
@@ -347,7 +361,25 @@ func (c Config) validate() error {
 	if _, err := time.LoadLocation(c.Worker.DailyCapTimezone); err != nil || c.Worker.DailyCapTimezone == "" {
 		errs = append(errs, fmt.Errorf("worker.daily_cap_timezone %q is not a time zone such as \"UTC\" or \"Europe/Berlin\"", c.Worker.DailyCapTimezone))
 	}
+	if c.Worker.ReadStreams <= 0 {
+		errs = append(errs, errors.New("worker.read_streams must be positive"))
+	}
+	if c.Worker.DownloadConnections <= 0 {
+		errs = append(errs, errors.New("worker.download_connections must be positive"))
+	}
+	if c.Read.ReadAhead <= 0 {
+		errs = append(errs, errors.New("read.read_ahead must be positive"))
+	}
+	if c.Read.ResendAfter <= 0 {
+		errs = append(errs, errors.New("read.resend_after must be positive"))
+	}
 	for name, o := range c.Workers {
+		if o.ReadStreams < 0 {
+			errs = append(errs, fmt.Errorf("workers.%s.read_streams must not be negative", name))
+		}
+		if o.DownloadConnections < 0 {
+			errs = append(errs, fmt.Errorf("workers.%s.download_connections must not be negative", name))
+		}
 		if o.SliceSize < 0 {
 			errs = append(errs, fmt.Errorf("workers.%s.slice_size must not be negative", name))
 		}

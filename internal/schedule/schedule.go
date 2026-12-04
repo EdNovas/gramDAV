@@ -7,11 +7,15 @@
 // preferably one below its daily cap (cap.go), else the first by name.
 // When there is none, Upload waits.
 //
+// Reads ask for a [ReadStream] per GET (read.go): Workers that serve fewer
+// read streams than their config worker.read_streams; a stream waits for
+// one when all are busy.
+//
 // Flood waits: whoever gets one from Telegram reports it
 // ([Scheduler.FloodWait], or [Slot.OnFloodWait] for uploads). The Worker then
-// gets no task at all until the wait is over: no new upload slot, and
-// [Scheduler.FloodedUntil] tells reads and background jobs to leave it
-// alone. An upload whose Worker must wait at most Options.MaxInPlaceWait
+// gets no task at all until the wait is over: no new upload slot, read
+// streams let go of it, and [Scheduler.FloodedUntil] tells background jobs
+// to leave it alone. An upload whose Worker must wait at most Options.MaxInPlaceWait
 // waits it out and goes on with the same Worker, sending nothing meanwhile
 // ([Slot.Client]); a longer wait makes it fail with ErrFlooded, and the
 // uploader sends the slice again with another Worker.
@@ -141,16 +145,6 @@ func (s *Scheduler) FloodedUntil(w *worker.Worker) time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.stateLocked(w).floodUntil
-}
-
-// Available returns the connected Workers that are members of ch and not
-// flood-waited, ordered by name.
-func (s *Scheduler) Available(ch channel.Channel) []*worker.Worker {
-	m := members(s.o.Workers(), ch)
-	now := time.Now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return slices.DeleteFunc(m, func(w *worker.Worker) bool { return s.stateLocked(w).floodUntil.After(now) })
 }
 
 // Member returns the first Worker by name that is a member of ch, is not

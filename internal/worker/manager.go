@@ -155,7 +155,8 @@ func (m *Manager) Refresh(ctx context.Context) {
 func (m *Manager) connect(ctx context.Context, i Info) {
 	w := &Worker{ID: i.ID, Name: i.Name, UserID: i.UserID, m: m, limits: i.Limits}
 	c, err := m.d.Telegram.Connect(ctx, &dbSession{d: m.d, id: i.ID, name: i.Name}, telegram.ConnectOptions{
-		OnAuthLost: func(e *telegram.AuthLostError) { m.disable(w, e) },
+		OnAuthLost:          func(e *telegram.AuthLostError) { m.disable(w, e) },
+		DownloadConnections: m.d.Config.DownloadConnections(i.Name),
 	})
 	if err != nil {
 		m.d.Log.Error("connect Worker", "worker", i.Name, "err", err)

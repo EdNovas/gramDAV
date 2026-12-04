@@ -51,6 +51,8 @@ func (n *Network) Connect(ctx context.Context, s telegram.SessionStorage, o tele
 	c.tc = tdtelegram.NewClient(n.appID, n.appHash, tdtelegram.Options{
 		SessionStorage: sessionStorage{s},
 		NoUpdates:      true,
+		// GetFile goes over FileDC's pool; 0 keeps gotd's default.
+		FilePoolSize: int64(o.DownloadConnections),
 		OnAuthLost: func(_ context.Context, err error) error {
 			c.convert(err) // reports it
 			return err     // stops the client

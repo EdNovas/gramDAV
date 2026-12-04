@@ -20,10 +20,13 @@
 // that what a cancelled, failed or interrupted upload posted is deleted,
 // also after a restart.
 //
-// Reading: a File reads a range of a file in aligned blocks of
-// telegram.MaxGetFileLimit and crops them. Any Worker can read any slice: it
-// fetches the message with its own channel access hash, and fetches it again
-// when the file reference has expired.
+// Reading (read.go): a File reads a range of a file in aligned blocks of
+// telegram.MaxGetFileLimit and crops them. A Reader is a read stream: it
+// requests Options.ReadAhead blocks at once, in memory only, delivers them
+// in order, sends a request again when it is slow (Options.ResendAfter), and
+// goes on with another Worker when Telegram tells one to wait. Any Worker can
+// read any slice: it fetches the message with its own channel access hash,
+// and fetches it again when the file reference has expired.
 //
 // Encryption: with Options.Encrypt, new content is encrypted with a new file
 // key (package encryption, tree.FormatEncrypted): uploading encrypts each
@@ -84,6 +87,11 @@ type Options struct {
 	// MultiWorkerReads spreads each read stream's blocks over every Worker
 	// that can serve it (config read.multi_worker).
 	MultiWorkerReads bool
+	// OnBlockRead, if set, is told about every block a read fetched, or
+	// failed to, except those no longer needed: for metrics of read
+	// latency and resends. It is called from many goroutines and must not
+	// block.
+	OnBlockRead func(BlockRead)
 	// Now is the clock; default time.Now.
 	Now func() time.Time
 	Log *slog.Logger

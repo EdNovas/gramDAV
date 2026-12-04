@@ -92,11 +92,35 @@ daily_cap = "100 GB"
 # Time zone whose midnight starts a new day for daily caps (an IANA name
 # such as "Europe/Berlin").
 daily_cap_timezone = "UTC"
+# How many reads (GETs) a Worker serves at once. A read that finds every
+# Worker busy waits up to 4 minutes for one, then gets 503.
+read_streams = 2
+# How many connections a Worker downloads over, shared by the reads it
+# serves; block requests beyond them wait for a free one. The prototype
+# measured 8-9 MiB/s per Worker with 8 (Telegram limits speed per account).
+download_connections = 8
 
 # Overrides for the Worker named premium-worker: slice_size,
-# concurrent_uploads and daily_cap.
+# concurrent_uploads, daily_cap, read_streams and download_connections.
 [workers.premium-worker]
 slice_size = "3000 MiB"
+
+[read]
+# Reads fetch the file from Telegram in 1 MiB blocks, in memory only (no
+# disk cache: use rclone's --vfs-cache-mode full).
+#
+# How many blocks a read requests at once ahead of what its client has read.
+read_ahead = 8
+# A block request still unanswered after this long is sent again on another
+# connection, and the first answer wins (about one request in ten takes over
+# 2 seconds on Telegram, some up to 30).
+resend_after = "3s"
+# Spread the blocks of each read over every Worker that is not told by
+# Telegram to wait, and resend slow requests with another Worker. Two
+# Workers read about 1.7 times as fast as one, but this sidesteps Telegram's
+# per-account speed limits more openly, which makes the accounts likelier to
+# be judged abusive. Off: each read uses one Worker at a time.
+multi_worker = false
 
 [integrity]
 # How often serve checks that every slice message is still in its storage
