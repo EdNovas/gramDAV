@@ -200,6 +200,42 @@ func TestCheckWaitsOutAFloodWaitAndFilesStayReadableMeanwhile(t *testing.T) {
 	expectDamaged(t, s, map[string]map[string]string{"/gone.bin": {"LOST": "1"}})
 }
 
+func TestCheckSkipsContentWhosePurgeHasBegun(t *testing.T) {
+	s, alice, _ := startWithStorage(t, gramdavtest.WithPurgeInterval(20*time.Millisecond))
+	old := putFile(t, s, alice, "old.bin", randomBytes(1, 1000))
+	putFile(t, s, alice, "kept.bin", randomBytes(2, 1000))
+	expectStatus(t, s.Do(t, "DELETE", davPath("alice", "old.bin"), &alice, nil, ""), http.StatusNoContent, "DELETE old.bin")
+	// Hold the purge of old.bin inside its deletion of the messages.
+	purging, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	var deletes atomic.Int64
+	s.Telegram.Intercept(func(ctx context.Context, c fake.Call) error {
+		if c.Method == fake.MethodDeleteMessages && deletes.Add(1) == 1 {
+			close(purging)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	})
+	s.Clock.Advance(retention + time.Minute)
+	<-purging
+	// As if Telegram had carried the deletion out already.
+	s.Telegram.DeleteMessage(old[0].channel, old[0].id)
+
+	out, err := s.CLI(t, "check")
+
+	if err != nil {
+		t.Fatalf("gramdav check: %v", err)
+	}
+	if !strings.Contains(out, "checked 1 slice message ") || !strings.Contains(out, ": 0 lost") {
+		t.Errorf("gramdav check printed %q, want it to check only kept.bin's message and find nothing lost", out)
+	}
+	expectDamaged(t, s, nil)
+}
+
 func TestCheckThatCannotReadAChannelFailsAndMarksNothingLost(t *testing.T) {
 	s, alice, _ := startWithStorage(t)
 	putFile(t, s, alice, "a.bin", randomBytes(1, 1000))

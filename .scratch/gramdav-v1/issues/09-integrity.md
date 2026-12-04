@@ -40,14 +40,14 @@ Blocked by: 03
 **实现（分支 `worktree-agent-a3bd61193d657c4ac`）**
 
 - 数据模型（迁移 `0009_integrity.sql`）：`slice_locations.lost_at` 记录发现该位置的消息已不存在（或没有文档）的时间，并有只含丢失行的部分索引；一个切片的所有位置都丢失时切片丢失，有丢失切片的树中文件即受损文件。`integrity_checks` 每次跑完的检查记一行（开始、结束、检查数、丢失数、未能检查数）。
-- 检查（`internal/integrity`）：按频道、按消息 ID 顺序每批最多 100 条调用 `channels.getMessages`，由一个已连接的频道成员 Worker 查询；结果原样写回：不存在或没有文档的标为丢失，之前标为丢失但这次查到的取消标记。检查覆盖所有切片消息，包括已删除、尚在保留期内的内容；`damaged` 只列目录树中的文件。
+- 检查（`internal/integrity`）：按频道、按消息 ID 顺序每批最多 100 条调用 `channels.getMessages`，由一个已连接的频道成员 Worker 查询；结果原样写回：不存在或没有文档的标为丢失，之前标为丢失但这次查到的取消标记。检查覆盖所有切片消息，包括已删除、尚在保留期内、可以 `restore` 的内容；已开始清理（08 的 `purging`）的内容跳过，它的消息是有意删除的，检查中途才开始清理的内容也不会被标记；`damaged` 只列目录树中的文件。
 - 限流：遇到 `FLOOD_WAIT`/`FLOOD_PREMIUM_WAIT` 时等满 Telegram 给出的时间，再由同一个 Worker 重试，不换 Worker，避免把限流分摊到读取要用的其他 Worker 上。其他错误换下一个成员 Worker；都失败时该频道其余消息记为“未检查”，绝不当作丢失，检查照常记录，`gramdav check` 以非零状态退出。
 - 定期：serve 后台运行，下次检查在上一次检查结束（无论是 serve 还是 `gramdav check` 跑的）之后 `[integrity] interval`（默认 `"30d"`）；从未检查过时，从最早的内容写入时间算起。所以频繁重启不会推迟检查。PostgreSQL 会话级咨询锁保证同一时间只有一个检查，第二个 `gramdav check` 报“already running”。
 - 命令：`gramdav check` 立即运行一次检查（自己连接 Worker，和 `channel` 命令一样），输出检查的消息数、频道数、丢失数和受损文件数；`gramdav damaged` 列出受损文件：PATH、SIZE（字节）、SLICES、LOST（丢失的切片序号，从 1 起）、CHANNEL。
 - 读取：打开文件时若布局中有丢失的切片，直接拒绝，GET 返回 **410 Gone**，即使请求的范围落在完好的切片里。读取时发现消息已不存在，同样标记丢失并返回 410；如果这发生在响应头已发出之后，则断开连接，下次读取在打开时就返回 410。
 - 可见性：`/healthz` 增加 `damaged files: N`；每次检查结束记日志，有受损文件时为 Warn；读取发现丢失、拒绝读取受损文件时也记 Warn。
-- 配置：新增 `config.Duration`，写作天数（`"30d"`、`"1.5d"`）或 Go 时长（`"12h"`）。
-- 验收各项都有自动测试（`e2e/integrity_test.go`），使用真实 rclone、真实 PostgreSQL 和模拟 Telegram，`go test -race ./...` 通过：删除一条切片消息后 `gramdav check` 标出受损文件、`gramdav damaged` 列出路径、大小、切片数和丢失的切片；读取受损文件返回 410（`rclone cat` 失败），读取其他文件正常；读取时发现消息不存在后文件即被列为受损；检查中注入限流后检查等满时间才完成，等待期间其他文件照常读取；查询频道失败时不标记任何丢失并报错；两个检查不会同时运行；serve 按配置间隔反复检查；`/healthz` 报告受损文件数。
+- 配置：`[integrity] interval` 使用 10 引入的 `config.Duration`（`"30d"`、`"1d12h"`、`"12h"`）。
+- 验收各项都有自动测试（`e2e/integrity_test.go`），使用真实 rclone、真实 PostgreSQL 和模拟 Telegram，`go test -race ./...` 通过：删除一条切片消息后 `gramdav check` 标出受损文件、`gramdav damaged` 列出路径、大小、切片数和丢失的切片；读取受损文件返回 410（`rclone cat` 失败），读取其他文件正常；读取时发现消息不存在后文件即被列为受损；检查中注入限流后检查等满时间才完成，等待期间其他文件照常读取；正在清理的内容不被检查、不算丢失；查询频道失败时不标记任何丢失并报错；两个检查不会同时运行；serve 按配置间隔反复检查；`/healthz` 报告受损文件数。
 
 **与 issue / spec 的出入**
 

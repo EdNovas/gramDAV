@@ -11,7 +11,9 @@
 // which asks Telegram for every slice message in batches of
 // telegram.MaxMessagesPerCall, and reads, which report a message they find
 // gone through [MarkLost]. The check records what Telegram says, so it also
-// unmarks a message that is there after all. Serve runs the check
+// unmarks a message that is there after all. It checks the messages of
+// retained content too (ticket 08: restoring it must give a whole file), but
+// skips content whose purge has begun. Serve runs the check
 // periodically ([Checker.Run]); `gramdav check` runs one at once. An
 // advisory lock (db.LockIntegrity) keeps two checks from running together.
 package integrity
@@ -183,13 +185,18 @@ func (c *Checker) Check(ctx context.Context) (Report, error) {
 	return r, errors.Join(errs...)
 }
 
+// notPurging restricts a statement on slice_locations to content whose purge
+// (ticket 08) has not begun: the purge deletes those messages on purpose.
+const notPurging = `NOT EXISTS (SELECT 1 FROM contents c WHERE c.id = slice_locations.content_id AND c.purging)`
+
 // checkChannel checks the slice messages of ch batch by batch, in message
-// order, adding to r.
+// order, adding to r. Messages of content being purged are skipped.
 func (c *Checker) checkChannel(ctx context.Context, conn *pgx.Conn, ch channel.Channel, r *Report) error {
 	after := 0
 	for first := true; ; first = false {
 		rows, err := conn.Query(ctx, `SELECT message_id FROM slice_locations
-			WHERE channel_id = $1 AND message_id > $2 ORDER BY message_id LIMIT $3`,
+			WHERE channel_id = $1 AND message_id > $2 AND `+notPurging+`
+			ORDER BY message_id LIMIT $3`,
 			ch.ID, after, telegram.MaxMessagesPerCall)
 		if err != nil {
 			return fmt.Errorf("storage channel %q: list slice messages: %w", ch.Title, err)
@@ -207,7 +214,7 @@ func (c *Checker) checkChannel(ctx context.Context, conn *pgx.Conn, ch channel.C
 		found, err := c.getMessages(ctx, ch, ids)
 		if err != nil {
 			var rest int64
-			if err := conn.QueryRow(ctx, "SELECT count(*) FROM slice_locations WHERE channel_id = $1 AND message_id > $2",
+			if err := conn.QueryRow(ctx, "SELECT count(*) FROM slice_locations WHERE channel_id = $1 AND message_id > $2 AND "+notPurging,
 				ch.ID, after).Scan(&rest); err == nil {
 				r.Unchecked += rest
 			}
@@ -221,9 +228,12 @@ func (c *Checker) checkChannel(ctx context.Context, conn *pgx.Conn, ch channel.C
 			}
 		}
 		// Record what Telegram says now: gone messages become lost, and a
-		// message marked lost that is there after all is not.
+		// message marked lost that is there after all is not. A purge that
+		// began since the batch was listed (say, during a flood wait) may
+		// have deleted some of them: those are left alone.
 		_, err = conn.Exec(ctx, `UPDATE slice_locations SET lost_at = CASE WHEN message_id = ANY($2) THEN now() END
-			WHERE channel_id = $1 AND message_id = ANY($3) AND (lost_at IS NULL) = (message_id = ANY($2))`,
+			WHERE channel_id = $1 AND message_id = ANY($3) AND (lost_at IS NULL) = (message_id = ANY($2))
+			AND `+notPurging,
 			ch.ID, lost, ids)
 		if err != nil {
 			return fmt.Errorf("storage channel %q: record lost slices: %w", ch.Title, err)
