@@ -3,6 +3,7 @@ package webdav
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"strings"
 
 	"gramdav/internal/content"
+	"gramdav/internal/telegram"
 	"gramdav/internal/tree"
 )
 
@@ -201,10 +203,21 @@ func (h *Handler) failContent(q *request, err error) bool {
 		http.Error(q.w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, content.ErrTimeout), errors.Is(err, content.ErrNoWorker):
 		http.Error(q.w, err.Error(), http.StatusServiceUnavailable)
+	case isAuthLost(err):
+		// The Worker is disabled now; another one may take the retry.
+		http.Error(q.w, "a Worker lost its Telegram authorization; try again", http.StatusServiceUnavailable)
+	case errors.Is(err, context.Canceled) && q.r.Context().Err() != nil:
+		// The client went away; nobody reads this.
+		q.w.WriteHeader(http.StatusServiceUnavailable)
 	default:
 		return false
 	}
 	return true
+}
+
+func isAuthLost(err error) bool {
+	_, ok := telegram.AsAuthLost(err)
+	return ok
 }
 
 // sha1Of returns a file's SHA-1 in hex. rclone's nextcloud mode needs one

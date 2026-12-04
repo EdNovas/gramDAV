@@ -64,8 +64,32 @@ func (c Channel) For(workerID int64) (telegram.Channel, bool) {
 	return telegram.Channel{ID: c.TelegramID, AccessHash: h}, ok
 }
 
-// List returns every storage channel, oldest first.
+// List returns every storage channel, oldest first, with its usage.
+// Counting the usage reads every slice location; use ByID where it is not
+// needed.
 func List(ctx context.Context, pool *pgxpool.Pool) ([]Channel, error) {
+	return list(ctx, pool, `
+		SELECT l.channel_id, count(*) AS messages, sum(s.size)::bigint AS bytes
+		FROM slice_locations l JOIN slices s ON s.content_id = l.content_id AND s.seq = l.seq
+		GROUP BY l.channel_id`)
+}
+
+// ByID returns every storage channel by database ID without its usage
+// (Messages and UsedBytes are 0): enough to read slices, cheaply.
+func ByID(ctx context.Context, pool *pgxpool.Pool) (map[int64]Channel, error) {
+	channels, err := list(ctx, pool, `SELECT 0::bigint AS channel_id, 0::bigint AS messages, 0::bigint AS bytes WHERE false`)
+	if err != nil {
+		return nil, err
+	}
+	byID := map[int64]Channel{}
+	for _, c := range channels {
+		byID[c.ID] = c
+	}
+	return byID, nil
+}
+
+// list lists the channels with the usage that usageSQL counts.
+func list(ctx context.Context, pool *pgxpool.Pool, usageSQL string) ([]Channel, error) {
 	rows, err := pool.Query(ctx, `
 		SELECT c.id, c.telegram_id, c.title, c.creator_id, w.name, w.disabled_reason IS NULL,
 		       coalesce(u.messages, 0), coalesce(u.bytes, 0),
@@ -74,11 +98,7 @@ func List(ctx context.Context, pool *pgxpool.Pool) ([]Channel, error) {
 		       coalesce(array_agg(mw.name ORDER BY mw.name) FILTER (WHERE m.worker_id IS NOT NULL), '{}')
 		FROM storage_channels c
 		JOIN workers w ON w.id = c.creator_id
-		LEFT JOIN (
-		    SELECT l.channel_id, count(*) AS messages, sum(s.size)::bigint AS bytes
-		    FROM slice_locations l JOIN slices s ON s.content_id = l.content_id AND s.seq = l.seq
-		    GROUP BY l.channel_id
-		) u ON u.channel_id = c.id
+		LEFT JOIN (`+usageSQL+`) u ON u.channel_id = c.id
 		LEFT JOIN channel_members m ON m.channel_id = c.id
 		LEFT JOIN workers mw ON mw.id = m.worker_id
 		GROUP BY c.id, w.name, w.disabled_reason, u.messages, u.bytes

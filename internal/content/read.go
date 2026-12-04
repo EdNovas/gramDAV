@@ -35,17 +35,12 @@ func (s *Store) Open(ctx context.Context, n tree.Node) (*File, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := &File{s: s, layout: l, channels: map[int64]channel.Channel{},
-		readers: map[int64]*worker.Worker{}, docs: map[tree.Location]telegram.Document{}}
+	f := &File{s: s, layout: l, readers: map[int64]*worker.Worker{}, docs: map[tree.Location]telegram.Document{}}
 	if len(l.Slices) == 0 {
 		return f, nil
 	}
-	channels, err := channel.List(ctx, s.o.Pool)
-	if err != nil {
+	if f.channels, err = channel.ByID(ctx, s.o.Pool); err != nil {
 		return nil, err
-	}
-	for _, c := range channels {
-		f.channels[c.ID] = c
 	}
 	return f, nil
 }
