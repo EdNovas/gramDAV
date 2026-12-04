@@ -91,3 +91,7 @@ Blocked by: 05
 - 没有连接真实 Telegram（13）：真实的限流是按方法还是按账号计算，gotd 在会话失效时何时调用 OnAuthLost，都没有验证。
 - 真实账号的每日上限阈值，以及 100 GB 级别的用量，没有实测；测试用 1 MiB 的上限和很小的切片。
 - 同一个 Worker 的多个 gramDAV 进程（如 `gramdav check` 与 serve 同时运行）彼此不知道对方的限流状态，`worker_uploads` 只有 serve 写入。
+
+**评审后修复（2026-12-04）**
+
+- 普通 PUT 也经暂存：请求体按切片写入暂存，切片由与分块上传相同的 `upload.send` 上传。长限流或 Worker 失效时改由其他 Worker 从暂存重传，不再返回 503；全部 Worker 都在等待时，等满 `Wait` 才返回 503。上面“普通 PUT 没有暂存”一条不再成立。

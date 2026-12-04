@@ -23,7 +23,7 @@ gramDAV 不应作为不可再生数据的唯一副本。
 - 在 <https://my.telegram.org> 申请的 `api_id` 和 `api_hash`，所有 Worker 共用一组。
 - 2–3 个由管理员本人持有、不是主号的 Telegram **用户账号**作为 Worker（ADR-0001，不支持 Bot）。
 - 磁盘：
-  - 暂存（`[upload] spool_dir`）：每个进行中的分块上传最多占两个切片，按 2 × 切片大小 × rclone `--transfers` 预留，默认切片 1 GiB。
+  - 暂存（`[upload] spool_dir`）：每个进行中的上传（分块上传和普通 PUT）最多占两个切片，按 2 × 切片大小 × rclone `--transfers` 预留，默认切片 1 GiB。
   - rclone 的读取缓存（`--vfs-cache-mode full`），按要缓存的影音大小预留。
   - mergerfs 的本地盘分支，存放还没上传的新文件。
   - **另一块物理盘**放元数据备份，不能和数据库在同一块盘上。

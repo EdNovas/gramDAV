@@ -1,10 +1,7 @@
 package content
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	"crypto/sha1"
 	"errors"
 	"fmt"
 	"io"
@@ -35,8 +32,8 @@ var (
 	// sent.
 	ErrChecksumMismatch = errors.New("the content does not match the checksum the client sent")
 	// ErrTimeout means Telegram did not confirm the upload within
-	// Options.Wait. The upload goes on in the background and its messages
-	// are deleted when it ends.
+	// Options.Wait after the body arrived. The upload ends: what it posted
+	// is deleted.
 	ErrTimeout = errors.New("Telegram has not confirmed the upload in time; try again")
 )
 
@@ -51,6 +48,14 @@ func (e *BodyError) Unwrap() error { return e.Err }
 // returns once Telegram has confirmed every slice and the file is committed
 // to the tree, or with ErrTimeout when that takes longer than Options.Wait
 // after the body has arrived. Put reads body only until it returns.
+//
+// A plain PUT is an upload like a chunked one (upload.go) whose only chunk
+// is the request body: the body goes through the spool, at most two slices
+// of it at a time, and each slice is uploaded as soon as it is complete,
+// with the same rules for Worker choice, flood waits and lost Workers. A
+// slice whose Worker must wait longer than in place, or is lost, goes again
+// from the spool with another Worker; while every Worker waits, the PUT
+// gets ErrTimeout (503) after Options.Wait, and rclone sends it again.
 func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.Reader, o PutOptions) (created bool, err error) {
 	if o.Size > o.MaxSize {
 		return false, ErrTooLarge
@@ -58,106 +63,57 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 	if err := s.o.Tree.CheckPut(ctx, p); err != nil {
 		return false, err
 	}
-	ch, nc, err := s.place(ctx)
+	u, err := s.newUpload(ctx, uploadKey{}, true)
 	if err != nil {
 		return false, err
 	}
-	// The PUT is recorded, with every slice it posts, until it commits:
-	// what it posted is deleted if it does not, also after a restart.
-	id, err := s.insertPut(ctx)
+	s.uploadsMu.Lock()
+	s.runLocked(u)
+	s.uploadsMu.Unlock()
+	created, err = u.put(ctx, p, mtime, &limitedBody{r: body, left: o.MaxSize}, o.SHA1)
 	if err != nil {
-		return false, err
+		u.end(err)
 	}
-	abort := func(l tree.Layout, why string) {
-		s.abort(id, why, l.Slices)
-		s.setLive(id, false)
-	}
+	return created, err
+}
 
-	// The upload runs on its own goroutine with a context that outlives
-	// the request, fed through a pipe from this one, which alone reads the
-	// body. When this goroutine gives up, it calls abandon; the upload then
-	// deletes what it posted instead of handing it over. It also does when
-	// it fails.
-	type result struct {
-		layout tree.Layout
-		err    error
+// put receives body, the whole file, commits it as the file p and reports
+// whether p is new. sum is the SHA-1 the client sent, or nil.
+func (u *upload) put(ctx context.Context, p tree.Path, mtime time.Time, body io.Reader, sum []byte) (created bool, err error) {
+	if err := u.receive(ctx, body); err != nil {
+		return false, err
 	}
-	pr, pw := io.Pipe()
-	results := make(chan result)
-	abandoned := make(chan struct{})
-	// waits ends the upload's waits (for a Worker, out flood waits) once
-	// it is abandoned; nothing it sends is interrupted.
-	waits, stopWaiting := context.WithCancel(s.bg)
-	var why string // written before abandoned is closed
-	abandon := func(reason string) {
-		why = reason
-		close(abandoned)
-		stopWaiting()
+	if err := u.finish(ctx, p, sum); err != nil {
+		return false, err
 	}
-	s.wg.Go(func() {
-		defer stopWaiting()
-		l, err := s.upload(waits, id, ch, nc.key, pr, o.Size)
-		pr.CloseWithError(err)
-		if err != nil {
-			abort(l, "its upload failed: "+err.Error())
-		}
-		select {
-		case results <- result{l, err}:
-		case <-abandoned:
-			if err == nil {
-				abort(l, why)
+	created, err = u.commit(ctx, p, mtime)
+	if errors.Is(err, ErrNotConfirmed) {
+		return false, ErrTimeout
+	}
+	return created, err
+}
+
+// receive appends what body holds, up to its end, to the spool.
+func (u *upload) receive(ctx context.Context, body io.Reader) error {
+	if err := u.acquire(ctx); err != nil {
+		return err
+	}
+	defer u.release()
+	buf := make([]byte, 256<<10)
+	for {
+		k, err := body.Read(buf)
+		if k > 0 {
+			if err := u.append(ctx, buf[:k]); err != nil {
+				return err
 			}
 		}
-	})
-
-	h := sha1.New()
-	n, err := io.Copy(pw, io.TeeReader(&limitedBody{r: body, left: o.MaxSize}, h))
-	if err != nil {
-		var be *BodyError
-		if errors.Is(err, ErrTooLarge) || errors.As(err, &be) {
-			pw.CloseWithError(err)
-			abandon(err.Error())
-			return false, err
+		if errors.Is(err, io.EOF) {
+			return nil
 		}
-		// The upload failed and closed the pipe; it has the reason.
-		return false, (<-results).err
+		if err != nil {
+			return err
+		}
 	}
-	pw.Close()
-	sum := h.Sum(nil)
-	if o.SHA1 != nil && !bytes.Equal(o.SHA1, sum) {
-		abandon(ErrChecksumMismatch.Error())
-		return false, ErrChecksumMismatch
-	}
-
-	timer := time.NewTimer(s.o.Wait)
-	defer timer.Stop()
-	var res result
-	select {
-	case res = <-results:
-	case <-timer.C:
-		abandon("Telegram confirmed it after the client was told to retry")
-		return false, ErrTimeout
-	case <-ctx.Done():
-		abandon("the client went away")
-		return false, ctx.Err()
-	}
-	if res.err != nil {
-		return false, res.err
-	}
-	l := res.layout
-	if l.Size != n {
-		s.wg.Go(func() { abort(l, "it does not match the request body") })
-		return false, fmt.Errorf("uploaded %d bytes of a %d-byte body", l.Size, n)
-	}
-	l = nc.layout(l, sum)
-	// Commit even if the client has just gone: the content is complete.
-	created, err = s.o.Tree.PutFileThen(context.WithoutCancel(ctx), p, mtime, l, putCommitted(id))
-	if err != nil {
-		s.wg.Go(func() { abort(l, "storing the file failed: "+err.Error()) })
-		return false, err
-	}
-	s.setLive(id, false)
-	return created, nil
 }
 
 // limitedBody reads a request body, failing with ErrTooLarge once it is
@@ -183,58 +139,6 @@ func (b *limitedBody) Read(p []byte) (int, error) {
 		err = &BodyError{err}
 	}
 	return n, err
-}
-
-// upload cuts the file's bytes r into slices and uploads each to ch, as a
-// stream, with a Worker the scheduler picks per slice and that Worker's
-// slice size. key encrypts them unless it is nil; a slice then holds as
-// many whole encryption segments as fit in the slice size. size is r's
-// length if known, else -1. It records every slice posted as one of the
-// upload id's. The returned layout, which has no Format, FileKey or SHA1
-// yet, holds the slices posted also on failure.
-//
-// ctx bounds the waits: for a free Worker (at most Options.Wait each) and
-// out flood waits in place. The slices are sent with the Store's
-// background context, which a client cannot interrupt halfway. A slice's
-// bytes are gone once sent: when its Worker must wait longer than in place
-// (schedule.ErrFlooded) or is lost, the upload fails, and the client sends
-// the file again (chunked uploads send slices again from the spool instead:
-// upload.send).
-func (s *Store) upload(ctx context.Context, id int64, ch channel.Channel, key *encryption.FileKey, r io.Reader, size int64) (l tree.Layout, err error) {
-	br := bufio.NewReader(r)
-	for {
-		if _, err := br.Peek(1); errors.Is(err, io.EOF) {
-			return l, nil
-		} else if err != nil {
-			return l, err
-		}
-		slot, err := s.o.Schedule.Upload(ctx, ch, schedule.UploadOptions{MaxWait: s.o.Wait})
-		if err != nil {
-			return l, err
-		}
-		w := slot.Worker
-		capacity := sliceCapacity(w.Limits().SliceSize, key)
-		if capacity <= 0 {
-			slot.Release()
-			return l, capacityError(w)
-		}
-		known := int64(-1)
-		if size >= 0 {
-			known = min(size-l.Size, capacity)
-		}
-		sl, err := s.uploadSlice(slot, ch, key, l.Size, io.LimitReader(br, capacity), known)
-		slot.Release()
-		if sl.Locations != nil {
-			l.Slices = append(l.Slices, sl)
-			l.Size += sl.Size
-			if rerr := s.recordSlice(id, sl); rerr != nil && err == nil {
-				err = rerr
-			}
-		}
-		if err != nil {
-			return l, fmt.Errorf("Worker %s: upload slice %d: %w", w.Name, len(l.Slices), err)
-		}
-	}
 }
 
 // sliceCapacity is how many bytes of a file a slice of at most sliceSize

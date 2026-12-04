@@ -315,17 +315,20 @@ func TestMetricsReportUploadsInProgressTheSlicesEachWorkerUploadsAndWhatTheSpool
 	expectStatus(t, s.Do(t, "MKCOL", uploadPath("alice", "up", ""), &alice, nil, ""), http.StatusCreated, "MKCOL")
 	expectStatus(t, s.Do(t, "PUT", uploadPath("alice", "up", chunk(0, len(chunkData)-1)), &alice, nil, string(chunkData)),
 		http.StatusCreated, "PUT chunk")
-	// And a plain PUT waiting for Telegram too.
-	plain := putAsync(s, alice, davPath("alice", "small.bin"), randomBytes(14, 1<<20))
+	// And a plain PUT waiting for Telegram too, its body in the spool.
+	plainData := randomBytes(14, 1<<20)
+	plain := putAsync(s, alice, davPath("alice", "small.bin"), plainData)
+	spooled := float64(len(chunkData) + len(plainData))
 
-	eventually(t, "/metrics reports both uploads in progress", func() bool {
+	eventually(t, "/metrics reports both uploads in progress and what the spool holds", func() bool {
 		m := scrape(t, s)
 		chunked, _ := m.value("gramdav_uploads_in_progress", "kind", "chunked")
 		plain, _ := m.value("gramdav_uploads_in_progress", "kind", "plain")
-		return chunked == 1 && plain == 1
+		spool, _ := m.value("gramdav_spool_bytes")
+		return chunked == 1 && plain == 1 && spool == spooled
 	})
 	m = scrape(t, s)
-	expectMetric(t, m, float64(len(chunkData)), "gramdav_spool_bytes")
+	expectMetric(t, m, spooled, "gramdav_spool_bytes")
 	for _, w := range []string{"w1", "w2"} {
 		// One slice each: every Worker uploads one at a time.
 		expectMetric(t, m, 1, "gramdav_worker_uploading_slices", "worker", w)

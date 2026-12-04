@@ -130,12 +130,13 @@ multi_worker = false
 interval = "30d"
 
 [upload]
-# Chunked uploads (rclone's nextcloud mode, for files larger than its
-# nextcloud_chunk_size). gramDAV cuts them into slices while they arrive and
-# keeps each slice in the spool until Telegram has confirmed it: at most two
-# slices per upload in progress (one being uploaded, one being received), so
-# allow 2 x slice_size x the number of concurrent uploads (rclone
-# --transfers). gramDAV creates the directory and empties it when it starts.
+# Uploads: plain PUTs and chunked uploads (rclone's nextcloud mode, for files
+# larger than its nextcloud_chunk_size). gramDAV cuts each file into slices
+# while it arrives and keeps each slice in the spool until Telegram has
+# confirmed it, so that another Worker can send it again: at most two slices
+# per upload in progress (one being uploaded, one being received), so allow
+# 2 x slice_size x the number of concurrent uploads (rclone --transfers).
+# gramDAV creates the directory and empties it when it starts.
 spool_dir = "/var/lib/gramdav/spool"
 # After an upload is committed, a repeated MOVE of it still succeeds for this
 # long, in case the client never got the first answer.

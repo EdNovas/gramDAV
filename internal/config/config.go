@@ -62,9 +62,10 @@ type Read struct {
 	MultiWorker bool `toml:"multi_worker"`
 }
 
-// Upload is the [upload] section: chunked uploads (ADR-0004).
+// Upload is the [upload] section: uploads, plain PUTs and chunked uploads
+// (ADR-0004).
 type Upload struct {
-	// SpoolDir is where chunked uploads keep the data they received until
+	// SpoolDir is where uploads keep the data they received until
 	// Telegram has confirmed it: at most two slices per upload in progress.
 	// gramDAV creates it, and empties it when it starts.
 	SpoolDir string `toml:"spool_dir"`

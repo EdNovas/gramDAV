@@ -44,13 +44,11 @@ func (s *Store) insertUpload(ctx context.Context, key uploadKey) (id int64, err 
 	return id, nil
 }
 
-// insertPut records a plain PUT in progress; the sweeper leaves it alone
-// until it is done.
+// insertPut records a plain PUT in progress.
 func (s *Store) insertPut(ctx context.Context) (id int64, err error) {
 	if err := s.o.Pool.QueryRow(ctx, "INSERT INTO uploads (state) VALUES ('active') RETURNING id").Scan(&id); err != nil {
 		return 0, fmt.Errorf("record upload: %w", err)
 	}
-	s.setLive(id, true)
 	return id, nil
 }
 

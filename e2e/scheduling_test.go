@@ -372,8 +372,8 @@ func TestAWorkerFloodWaitedByAnUploadGetsNoTaskFromThePurgeOrTheIntegrityCheck(t
 		return nil
 	})
 	floodNext.Store(true)
-	expectStatus(t, s.Do(t, "PUT", davPath("alice", "new.bin"), &alice, nil, "new"), http.StatusServiceUnavailable,
-		"PUT whose Worker is told to wait 10 minutes")
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "new.bin"), &alice, nil, "new"), http.StatusCreated,
+		"PUT whose first Worker is told to wait 10 minutes")
 	at := time.Now()
 
 	// The purge deletes old.bin's message, and the periodic check finds
@@ -382,9 +382,56 @@ func TestAWorkerFloodWaitedByAnUploadGetsNoTaskFromThePurgeOrTheIntegrityCheck(t
 	s.Clock.Advance(retention + time.Minute)
 	s.Telegram.DeleteMessage(kept[0].channel, kept[0].id)
 
-	eventually(t, "the purge deletes old.bin's message", func() bool { return messageCount(s) == 0 })
+	eventually(t, "the purge deletes old.bin's message", func() bool { return messageCount(s) == 1 }) // new.bin's
 	eventually(t, "a periodic check finds kept.bin damaged", func() bool { return len(damagedRows(t, s)) == 1 })
 	for _, c := range calls.by(flooded.Load().(string), at) {
 		t.Errorf("the flood-waited Worker was asked to %s %v into its 10-minute wait", c.method, c.at.Sub(at).Round(time.Millisecond))
+	}
+}
+
+func TestAPlainPutWhoseWorkerMustWaitLongerThanInPlaceIsSentAgainFromTheSpoolByAnotherWorker(t *testing.T) {
+	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize))
+	path := davPath("alice", "a.bin")
+	expectStatus(t, s.Do(t, "PUT", path, &alice, nil, "old content"), http.StatusCreated, "PUT old content")
+	// Three slices of seven upload calls each: the tenth is in the second.
+	flood := &floodOnce{n: 10, flood: &telegram.FloodWaitError{Duration: 10 * time.Minute, Premium: true}}
+	calls := logCalls(s, flood.intercept)
+	data := randomBytes(1, 2*testSliceBytes+5)
+
+	resp := s.Do(t, "PUT", path, &alice, nil, string(data))
+
+	// A failed PUT would make rclone delete the file it overwrites.
+	expectStatus(t, resp, http.StatusNoContent, "PUT overwriting a file while its Worker is told to wait 10 minutes")
+	if got := s.Do(t, "GET", path, &alice, nil, ""); got.Body != string(data) {
+		t.Errorf("GET returns %d bytes, want the %d written", len(got.Body), len(data))
+	}
+	if got, want := messageCount(s), 1+slicesOf(len(data)); got != want {
+		t.Errorf("storage channels hold %d messages, want the old content's and one per slice, none twice and no orphan: %d", got, want)
+	}
+	phone, at := flood.phone.Load().(string), flood.at.Load().(time.Time)
+	if after := calls.by(phone, at); len(after) != 0 {
+		t.Errorf("the Worker flooded for 10 minutes made %d more calls since, want none", len(after))
+	}
+}
+
+func TestAPlainPutDuringWhichAWorkerIsLostSucceedsWithTheOtherWorker(t *testing.T) {
+	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize))
+	var calls atomic.Int64
+	logCalls(s, func(c fake.Call) error {
+		if isUpload(c) && calls.Add(1) == 10 {
+			s.Telegram.RevokeSessions(c.Phone)
+		}
+		return nil
+	})
+	data := randomBytes(2, 2*testSliceBytes+5)
+
+	resp := s.Do(t, "PUT", davPath("alice", "a.bin"), &alice, nil, string(data))
+
+	expectStatus(t, resp, http.StatusCreated, "PUT during which a Worker's session is revoked")
+	if got := s.Do(t, "GET", davPath("alice", "a.bin"), &alice, nil, ""); got.Body != string(data) {
+		t.Errorf("GET returns %d bytes, want the %d written", len(got.Body), len(data))
+	}
+	if got, want := messageCount(s), slicesOf(len(data)); got != want {
+		t.Errorf("storage channels hold %d messages, want one per slice: %d", got, want)
 	}
 }

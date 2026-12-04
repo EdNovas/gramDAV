@@ -4,16 +4,17 @@
 // fetches byte ranges back ([Store.Open]). Which slices make up a file is
 // recorded in the tree (tree.Layout); this package does the Telegram side.
 //
-// Writing: Put places the file in a storage channel (channel.Place), streams
-// the request body to Telegram slice by slice while it arrives, and commits
-// the file to the tree (tree.Store.PutFile) once Telegram has confirmed every
-// slice. It never leaves a message behind that the database does not know
-// about (ADR-0003): when an upload fails, the client gives up, or the commit
-// fails, the slices already posted are deleted again.
-//
-// Chunked uploads (ADR-0004, upload.go) receive a large file in chunks over
-// several requests into the spool on local disk, at most two slices per
-// upload, and upload each slice as soon as it is complete.
+// Writing: an upload places the file in a storage channel (channel.Place),
+// receives it into the spool on local disk, at most two slices at a time,
+// uploads each slice as soon as it is complete, and commits the file to the
+// tree (tree.Store.PutFile) once Telegram has confirmed every slice. A plain
+// PUT ([Store.Put]) receives the file in one request; a chunked upload
+// (ADR-0004, upload.go) in chunks over several. Both upload their slices the
+// same way (upload.send): a slice whose Worker must wait too long, or is
+// lost, goes again from the spool with another Worker. Writing never leaves
+// a message behind that the database does not know about (ADR-0003): when
+// an upload fails, the client gives up, or the commit fails, the slices
+// already posted are deleted again.
 //
 // Every upload, plain or chunked, and every message it posts is recorded in
 // the database (records.go) until the transaction that commits its file, so
@@ -120,13 +121,9 @@ type Store struct {
 var (
 	// ErrNoWorker means no Worker is connected that could do the transfer.
 	ErrNoWorker = schedule.ErrNoWorker
-	// ErrNoWorkerFree means every Worker that could take a plain PUT
-	// stayed busy or flood-waited for Options.Wait.
+	// ErrNoWorkerFree means every Worker that could serve a read stream
+	// stayed busy for Options.Wait.
 	ErrNoWorkerFree = schedule.ErrNoWorkerFree
-	// ErrFlooded means a plain PUT's Worker must wait for Telegram longer
-	// than an upload waits in place. The client sends the file again, and
-	// another Worker takes it.
-	ErrFlooded = schedule.ErrFlooded
 	// ErrSliceLost means a slice's message no longer exists or holds no
 	// document.
 	ErrSliceLost = errors.New("a slice of the file is lost from its storage channel")

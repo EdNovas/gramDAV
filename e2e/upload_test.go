@@ -362,7 +362,7 @@ func TestAnUploadNoRequestTouchesForTheIdleTimeoutIsCancelled(t *testing.T) {
 }
 
 func TestTheSlicesOfARefusedPutThatGramdavStoppedBeforeDeletingAreDeletedAfterARestart(t *testing.T) {
-	s, alice, _ := startWithStorage(t)
+	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize))
 	var (
 		hold    atomic.Bool
 		deletes atomic.Int64
@@ -378,8 +378,31 @@ func TestTheSlicesOfARefusedPutThatGramdavStoppedBeforeDeletingAreDeletedAfterAR
 		return nil
 	})
 	wrong := fmt.Sprintf("SHA1:%x", sha1.Sum([]byte("something else")))
-	expectStatus(t, s.Do(t, "PUT", davPath("alice", "a.bin"), &alice, map[string]string{"OC-Checksum": wrong},
-		string(randomBytes(12, 50<<10))), http.StatusBadRequest, "PUT with a wrong OC-Checksum")
+	// The body's first slice is posted before the rest arrives.
+	data := randomBytes(12, testSliceBytes+1000)
+	body, w := io.Pipe()
+	go func() {
+		w.Write(data[:testSliceBytes])
+		for deadline := time.Now().Add(10 * time.Second); messageCount(s) == 0 && time.Now().Before(deadline); {
+			time.Sleep(10 * time.Millisecond)
+		}
+		w.Write(data[testSliceBytes:])
+		w.Close()
+	}()
+	req, err := http.NewRequest("PUT", s.URL+davPath("alice", "a.bin"), body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.SetBasicAuth(alice.Name, alice.Password)
+	req.Header.Set("OC-Checksum", wrong)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("PUT with a wrong OC-Checksum: status %d, want 400", resp.StatusCode)
+	}
 	eventually(t, "gramDAV deletes the refused slice", func() bool { return deletes.Load() > 0 })
 
 	hold.Store(false)

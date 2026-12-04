@@ -14,7 +14,7 @@ type Uploads struct {
 	// Chunked and Plain count the chunked uploads and plain PUTs in
 	// progress.
 	Chunked, Plain int64
-	// SpoolBytes is what the spool holds: the bytes of chunked uploads
+	// SpoolBytes is what the spool holds: the bytes of uploads
 	// received and not yet confirmed by Telegram.
 	SpoolBytes int64
 }

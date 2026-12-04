@@ -8,8 +8,8 @@ import (
 	"strings"
 )
 
-// The spool (CONTEXT.md: 暂存) keeps what chunked uploads received until
-// Telegram has confirmed it. Each upload has its own directory in
+// The spool (CONTEXT.md: 暂存) keeps what uploads, plain PUTs and chunked
+// uploads, received until Telegram has confirmed it. Each upload has its own directory in
 // Options.SpoolDir, named spoolPrefix + its database ID, holding one file per
 // spooled slice, named after the file offset the slice starts at. A slice's
 // file is deleted as soon as Telegram has confirmed the slice; an upload's

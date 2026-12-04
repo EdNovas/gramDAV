@@ -48,6 +48,9 @@ import (
 // (upload_slices) as soon as Telegram has posted it, so that this works
 // across restarts too; New marks every upload of an earlier run aborted and
 // the sweeper (records.go) deletes their messages.
+//
+// A plain PUT (Store.Put, write.go) is an upload too, with its request body
+// as its only chunk and the end of the body as its MOVE.
 
 // Errors of chunked uploads.
 var (
@@ -82,12 +85,16 @@ var (
 // uploadKey names an upload: /dav/uploads/<credential>/<name>/.
 type uploadKey struct{ credential, name string }
 
-// upload is a chunked upload in progress. See the comment at the top.
+// upload is an upload in progress: a chunked upload, or a plain PUT. See
+// the comment at the top.
 type upload struct {
 	s   *Store
 	id  int64
-	key uploadKey
-	ch  channel.Channel
+	key uploadKey // zero for a plain PUT
+	// plain marks a plain PUT (Store.Put): its body is its only chunk, and
+	// once committed, nothing is kept of it for repeated MOVEs.
+	plain bool
+	ch    channel.Channel
 	// waits ends when the upload does: it bounds the uploader's waits for
 	// a Worker and out flood waits, never a slice being sent.
 	waits       context.Context
@@ -119,11 +126,8 @@ type upload struct {
 }
 
 // BeginUpload starts the upload name of credential (MKCOL
-// /dav/uploads/<credential>/<name>/). It places the file in a storage
-// channel. The spool cuts it into slices of the largest slice size among
-// the channel's Workers; each slice goes to whichever Worker the scheduler
-// picks, and one with smaller slices cuts it smaller (send). An upload by
-// that name that failed is replaced; a committed one is forgotten.
+// /dav/uploads/<credential>/<name>/). An upload by that name that failed is
+// replaced; a committed one is forgotten.
 //
 // Once every Worker has reached its daily cap, it refuses new uploads with
 // ErrDailyCap; an upload begun before goes on.
@@ -142,9 +146,25 @@ func (s *Store) BeginUpload(ctx context.Context, credential, name string) error 
 			"upload", name, "credential", credential)
 		return ErrDailyCap
 	}
-	ch, nc, err := s.place(ctx)
+	u, err := s.newUpload(ctx, key, false)
 	if err != nil {
 		return err
+	}
+	s.uploads[key] = u
+	s.runLocked(u)
+	return nil
+}
+
+// newUpload records a new upload, chunked (key) or a plain PUT (plain), and
+// creates its spool directory. It places the file in a storage channel. The
+// spool cuts it into slices of the largest slice size among the channel's
+// Workers; each slice goes to whichever Worker the scheduler picks, and one
+// with smaller slices cuts it smaller (send). Start its uploader with
+// runLocked.
+func (s *Store) newUpload(ctx context.Context, key uploadKey, plain bool) (*upload, error) {
+	ch, nc, err := s.place(ctx)
+	if err != nil {
+		return nil, err
 	}
 	var capacity int64
 	for _, w := range s.o.Schedule.Workers() {
@@ -153,26 +173,33 @@ func (s *Store) BeginUpload(ctx context.Context, credential, name string) error 
 		}
 	}
 	if capacity <= 0 {
-		return ErrNoWorker
+		return nil, ErrNoWorker
 	}
-	id, err := s.insertUpload(ctx, key)
+	var id int64
+	if plain {
+		id, err = s.insertPut(ctx)
+	} else {
+		id, err = s.insertUpload(ctx, key)
+	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	dir := spoolDirOf(s.o.SpoolDir, id)
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		s.dropRecord(id)
-		return fmt.Errorf("create the upload's spool directory: %w", err)
+		return nil, fmt.Errorf("create the upload's spool directory: %w", err)
 	}
 	waits, stopWaiting := context.WithCancel(s.bg)
-	u := &upload{
-		s: s, id: id, key: key, ch: ch, waits: waits, stopWaiting: stopWaiting, content: nc, capacity: capacity, dir: dir,
+	return &upload{
+		s: s, id: id, key: key, plain: plain, ch: ch, waits: waits, stopWaiting: stopWaiting, content: nc, capacity: capacity, dir: dir,
 		writing: make(chan struct{}, 1), changed: make(chan struct{}), sum: sha1.New(), lastUse: s.o.Now(),
-	}
-	s.uploads[key] = u
-	s.live[id] = true
+	}, nil
+}
+
+// runLocked starts u's uploader. Call it with s.uploadsMu held.
+func (s *Store) runLocked(u *upload) {
+	s.live[u.id] = true
 	s.wg.Go(u.run)
-	return nil
 }
 
 // WriteChunk appends the chunk holding the file's bytes [first, last] to the
@@ -346,7 +373,7 @@ func (u *upload) failure() error {
 	if u.err == nil || errors.Is(u.err, ErrUploadFailed) || errors.Is(u.err, ErrChecksumMismatch) {
 		return u.err
 	}
-	return fmt.Errorf("%w: %v", ErrUploadFailed, u.err)
+	return fmt.Errorf("%w: %w", ErrUploadFailed, u.err)
 }
 
 // end ends the upload with why unless it is committed, and reports whether
@@ -486,8 +513,10 @@ func (u *upload) finish(ctx context.Context, dst tree.Path, sum []byte) error {
 	if u.finishing {
 		return nil
 	}
-	if err := u.s.o.Tree.CheckPut(ctx, dst); err != nil {
-		return err
+	if !u.plain { // Put checked it before receiving the body
+		if err := u.s.o.Tree.CheckPut(ctx, dst); err != nil {
+			return err
+		}
 	}
 	u.finishing = true
 	u.handOver()
@@ -520,8 +549,12 @@ func (u *upload) commit(ctx context.Context, dst tree.Path, mtime time.Time) (cr
 		return false, err
 	}
 	l := u.content.layout(tree.Layout{Size: u.received, Slices: u.slices}, u.sum.Sum(nil))
+	record := u.s.commitRecord(u.id, dst)
+	if u.plain {
+		record = putCommitted(u.id)
+	}
 	// Commit even if the client has just gone: the content is complete.
-	created, err = u.s.o.Tree.PutFileThen(context.WithoutCancel(ctx), dst, mtime, l, u.s.commitRecord(u.id, dst))
+	created, err = u.s.o.Tree.PutFileThen(context.WithoutCancel(ctx), dst, mtime, l, record)
 	if err == nil {
 		u.committed, u.dst = true, dst
 		u.broadcast()
@@ -556,7 +589,7 @@ func (u *upload) run() {
 		u.mu.Lock()
 		u.slices = append(u.slices, posted...)
 		if err != nil && u.err == nil {
-			u.fail(fmt.Errorf("%w: %v", ErrUploadFailed, err))
+			u.fail(fmt.Errorf("%w: %w", ErrUploadFailed, err))
 			u.s.o.Log.Warn("chunked upload failed", "upload", u.key.name, "credential", u.key.credential, "err", err)
 		}
 		if err == nil {
