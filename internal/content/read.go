@@ -70,7 +70,9 @@ func (f *File) Size() int64 { return f.layout.Size }
 
 // Reader returns a reader of length bytes of the file starting at off. It
 // fetches the bytes block by block as they are read. It fails with
-// ErrSliceLost when a slice is gone, and with Telegram's error (such as a
+// ErrSliceLost when a slice is gone, with an error wrapping
+// encryption.ErrCorrupt when an encrypted segment does not authenticate
+// (before returning any of its bytes), and with Telegram's error (such as a
 // *telegram.FloodWaitError) when Telegram refuses.
 //
 // TODO(07): read ahead, resend slow requests, switch Workers on flood waits.

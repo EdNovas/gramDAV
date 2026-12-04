@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 
 	"github.com/pelletier/go-toml/v2"
+
+	"gramdav/internal/encryption"
 )
 
 // Config is the whole config file.
@@ -182,5 +184,26 @@ func (c Config) validate() error {
 			errs = append(errs, fmt.Errorf("workers.%s.slice_size must not be negative", name))
 		}
 	}
+	errs = append(errs, c.checkEncryptedSlices()...)
 	return errors.Join(errs...)
+}
+
+// checkEncryptedSlices reports slice sizes too small for one encrypted
+// segment, when encryption is on.
+func (c Config) checkEncryptedSlices() []error {
+	if !c.Encryption.Enabled {
+		return nil
+	}
+	var errs []error
+	tooSmall := func(key string, s Size) {
+		if s > 0 && s < encryption.StoredSegmentSize {
+			errs = append(errs, fmt.Errorf("%s must be at least %d bytes with encryption on: an encrypted slice holds whole %d-byte segments",
+				key, encryption.StoredSegmentSize, encryption.StoredSegmentSize))
+		}
+	}
+	tooSmall("worker.slice_size", c.Worker.SliceSize)
+	for name, o := range c.Workers {
+		tooSmall("workers."+name+".slice_size", o.SliceSize)
+	}
+	return errs
 }

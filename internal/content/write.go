@@ -66,10 +66,14 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 	if err != nil {
 		return false, err
 	}
-	format, key, sealedKey := tree.FormatPlain, (*encryption.FileKey)(nil), []byte(nil)
+	var (
+		format    = tree.FormatPlain
+		key       *encryption.FileKey // nil: unencrypted
+		sealedKey []byte
+	)
 	if s.o.Encrypt {
-		key, sealedKey = encryption.NewFileKey(s.o.Key)
 		format = tree.FormatEncrypted
+		key, sealedKey = encryption.NewFileKey(s.o.Key)
 	}
 
 	// The upload runs on its own goroutine with a context that outlives
