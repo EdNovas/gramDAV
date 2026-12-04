@@ -259,10 +259,10 @@ func Default() Config {
 
 		Encryption: Encryption{Enabled: true},
 		Backup: Backup{
-			Enabled:   true,
-			Interval:  Duration(6 * time.Hour),
-			Keep:      Duration(14 * 24 * time.Hour),
-			PgDump:    "pg_dump",
+			Enabled:  true,
+			Interval: Duration(6 * time.Hour),
+			Keep:     Duration(14 * 24 * time.Hour),
+			PgDump:   "pg_dump",
 		},
 		// Spec: check every slice message once a month.
 		Integrity: Integrity{Interval: Duration(30 * 24 * time.Hour)},
