@@ -86,6 +86,9 @@ func (s *Store) Restore(ctx context.Context, id int64, to Path, overwrite bool) 
 		if lin.found() && !lin.target().IsDir && !overwrite {
 			return ErrExists
 		}
+		if lin, err = mkdirAll(ctx, tx, lin, time.Now()); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE contents SET deleted_at = NULL, deleted_path = NULL, deleted_mtime = NULL
 			WHERE id = $1`, id); err != nil {
@@ -95,6 +98,28 @@ func (s *Store) Restore(ctx context.Context, id int64, to Path, overwrite bool) 
 		return err
 	})
 	return to, err
+}
+
+// mkdirAll creates the directories missing above l's path, with
+// modification time mtime, and returns the lineage including them. It fails
+// with ErrNoParent when a file is in the way.
+func mkdirAll(ctx context.Context, tx pgx.Tx, l lineage, mtime time.Time) (lineage, error) {
+	for len(l.nodes) < len(l.path) {
+		parent := l.nodes[len(l.nodes)-1]
+		if !parent.IsDir {
+			return l, ErrNoParent
+		}
+		n := Node{Name: l.path[len(l.nodes)-1], IsDir: true, ModTime: mtime}
+		err := tx.QueryRow(ctx, `
+			INSERT INTO nodes (parent_id, name, is_dir, mtime) VALUES ($1, $2, true, $3)
+			ON CONFLICT (parent_id, name) DO NOTHING
+			RETURNING id`, parent.id, n.Name, mtime).Scan(&n.id)
+		if err := insertError(err); err != nil {
+			return l, err
+		}
+		l.nodes = append(l.nodes, n)
+	}
+	return l, nil
 }
 
 // nonNil returns p as a non-nil slice, which pgx sends as an empty array

@@ -1,8 +1,11 @@
 package e2e
 
 import (
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -69,5 +72,86 @@ func TestDeletedFileIsListedAndRestoredToItsPathWithItsContentAndModTime(t *test
 	}
 	if rows := retained(t, s); len(rows) != 0 {
 		t.Errorf("restored content is still listed as retained: %v", rows)
+	}
+}
+
+func TestContentOfARecursivelyDeletedDirectoryAndOfAFileMovedOverIsRestored(t *testing.T) {
+	s, alice, rc := startWithStorage(t)
+	files := map[string][]byte{
+		"a/x.bin":   randomBytes(1, 10<<10),
+		"a/b/y.bin": randomBytes(2, 20<<10),
+		"c.bin":     randomBytes(3, 30<<10),
+	}
+	local := writeLocal(t, files)
+	rc.MustRun(t, "copy", local, "alice:top")
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "top/new.bin"), &alice, nil, "new content"), http.StatusCreated, "PUT new.bin")
+
+	rc.MustRun(t, "purge", "alice:top/a")
+	expectStatus(t, s.Do(t, "MOVE", davPath("alice", "top/new.bin"), &alice,
+		map[string]string{"Destination": s.URL + davPath("alice", "top/c.bin"), "Overwrite": "T"}, ""),
+		http.StatusNoContent, "MOVE over c.bin")
+
+	underA := retained(t, s, "/top/a")
+	var ids []string
+	for _, r := range underA {
+		ids = append(ids, r["ID"])
+	}
+	if got := retainedPaths(underA); !slices.Equal(got, []string{"/top/a/b/y.bin", "/top/a/x.bin"}) {
+		t.Fatalf("restore list /top/a shows %q, want the two files of the deleted directory", got)
+	}
+	restore(t, s, ids...)
+	restore(t, s, "-overwrite", retainedAt(t, s, "/top/c.bin")["ID"])
+
+	rc.MustRun(t, "check", "--download", local, "alice:top")
+}
+
+// retainedPaths returns the sorted PATH column of restore list rows.
+func retainedPaths(rows []map[string]string) []string {
+	var ps []string
+	for _, r := range rows {
+		ps = append(ps, r["PATH"])
+	}
+	slices.Sort(ps)
+	return ps
+}
+
+func TestOverwrittenContentIsRestoredElsewhereOrOverTheFileOnlyWhenAsked(t *testing.T) {
+	s, alice, rc := startWithStorage(t)
+	path := davPath("alice", "a.txt")
+	expectStatus(t, s.Do(t, "PUT", path, &alice, nil, "first"), http.StatusCreated, "PUT first")
+	expectStatus(t, s.Do(t, "PUT", path, &alice, nil, "second"), http.StatusNoContent, "PUT second")
+	first := retainedAt(t, s, "/a.txt")["ID"]
+
+	restore(t, s, "-to", "/old/first.txt", first)
+
+	if got := s.Do(t, "GET", davPath("alice", "old/first.txt"), &alice, nil, ""); got.Body != "first" {
+		t.Errorf("restored copy holds %q, want %q", got.Body, "first")
+	}
+	expectStatus(t, s.Do(t, "PUT", path, &alice, nil, "third"), http.StatusNoContent, "PUT third")
+	second := retainedAt(t, s, "/a.txt")["ID"]
+
+	if _, err := s.CLI(t, "restore", second); err == nil {
+		t.Error("restore over an existing file without -overwrite succeeded")
+	}
+	if got := s.Do(t, "GET", path, &alice, nil, ""); got.Body != "third" {
+		t.Errorf("after a refused restore the file holds %q, want %q", got.Body, "third")
+	}
+
+	restore(t, s, "-overwrite", second)
+
+	if got := s.Do(t, "GET", path, &alice, nil, ""); got.Body != "second" {
+		t.Errorf("after restore -overwrite the file holds %q, want %q", got.Body, "second")
+	}
+	third := retainedAt(t, s, "/a.txt")["ID"]
+	restore(t, s, "-to", "third.txt", third)
+	if got := s.Do(t, "GET", davPath("alice", "third.txt"), &alice, nil, ""); got.Body != "third" {
+		t.Errorf("the content replaced by restore -overwrite holds %q, want %q", got.Body, "third")
+	}
+	var about struct{ Used int64 }
+	if err := json.Unmarshal([]byte(rc.MustRun(t, "about", "--json", "alice:")), &about); err != nil {
+		t.Fatal(err)
+	}
+	if want := int64(len("first") + len("second") + len("third")); about.Used != want {
+		t.Errorf("quota used = %d, want the %d bytes of the three files now in the tree", about.Used, want)
 	}
 }
