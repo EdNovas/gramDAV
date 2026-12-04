@@ -120,6 +120,10 @@ func New(ctx context.Context, o Options) (*Scheduler, error) {
 // Workers returns the Workers that can be used now.
 func (s *Scheduler) Workers() []*worker.Worker { return s.o.Workers() }
 
+// MaxInPlaceWait is the longest flood wait a transfer waits out with the
+// same Worker (spec: 4 minutes, for uploads and for reads alike).
+func (s *Scheduler) MaxInPlaceWait() time.Duration { return s.o.MaxInPlaceWait }
+
 // FloodWait records that Telegram asked w to wait d: w gets no task until
 // then.
 func (s *Scheduler) FloodWait(w *worker.Worker, d time.Duration) {

@@ -138,6 +138,8 @@ func (s *Store) BeginUpload(ctx context.Context, credential, name string) error 
 		delete(s.uploads, key)
 	}
 	if s.o.Schedule.CapReached() {
+		s.o.Log.Warn("refused a chunked upload: every Worker has reached its daily cap (worker.daily_cap)",
+			"upload", name, "credential", credential)
 		return ErrDailyCap
 	}
 	ch, nc, err := s.place(ctx)
