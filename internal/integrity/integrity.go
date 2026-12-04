@@ -4,10 +4,16 @@
 // A slice location is lost when its message is gone from the storage
 // channel or holds no document; slice_locations.lost_at records when that
 // was found. A slice is lost when all its locations are (v1 writes one), and
-// a file with a lost slice is a damaged file. Two things find lost
-// locations: the integrity check ([Checker.Check]), which asks Telegram for
-// every slice message in batches of telegram.MaxMessagesPerCall, and reads,
-// which report a message they find gone through [MarkLost].
+// a file with a lost slice is a damaged file: reading it fails
+// (content.Store.Open), and [Damaged] lists it.
+//
+// Two things find lost locations: the integrity check ([Checker.Check]),
+// which asks Telegram for every slice message in batches of
+// telegram.MaxMessagesPerCall, and reads, which report a message they find
+// gone through [MarkLost]. The check records what Telegram says, so it also
+// unmarks a message that is there after all. Serve runs the check
+// periodically ([Checker.Run]); `gramdav check` runs one at once. An
+// advisory lock (db.LockIntegrity) keeps two checks from running together.
 package integrity
 
 import (
@@ -207,7 +213,8 @@ func (c *Checker) checkChannel(ctx context.Context, conn *pgx.Conn, ch channel.C
 			}
 			return fmt.Errorf("storage channel %q: %w", ch.Title, err)
 		}
-		var lost []int32
+		// Not nil: pgx would send NULL, and ANY(NULL) never unmarks.
+		lost := []int32{}
 		for _, id := range ids {
 			if !found[int(id)] {
 				lost = append(lost, id)
