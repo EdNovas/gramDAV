@@ -1,6 +1,8 @@
 package e2e
 
 import (
+	"bytes"
+	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
@@ -8,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"gramdav/internal/config"
 	"gramdav/internal/gramdavtest"
 )
 
@@ -32,7 +35,7 @@ var (
 func scrape(t *testing.T, s *gramdavtest.Server) scraped {
 	t.Helper()
 	r := s.Do(t, "GET", "/metrics", nil, nil, "")
-	expectStatus(t, r, 200, "GET /metrics")
+	expectStatus(t, r, http.StatusOK, "GET /metrics")
 	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/plain; version=0.0.4") {
 		t.Errorf("GET /metrics: Content-Type %q, want the Prometheus text format", ct)
 	}
@@ -152,4 +155,64 @@ func TestMetricsReportTheStateOfEachWorker(t *testing.T) {
 	expectMetric(t, m, 0, "gramdav_worker_state", "worker", "w2", "state", "connected")
 	expectMetric(t, m, 1, "gramdav_worker_state", "worker", "w1", "state", "connected")
 	expectMetric(t, m, 1, "gramdav_workers_connected")
+}
+
+// sumOver adds up the series name{worker=w} of the Workers ws.
+func (m scraped) sumOver(t *testing.T, name string, ws ...string) float64 {
+	t.Helper()
+	var sum float64
+	for _, w := range ws {
+		v, ok := m.value(name, "worker", w)
+		if !ok {
+			t.Errorf("/metrics has no series %s", series(name, "worker", w))
+		}
+		sum += v
+	}
+	return sum
+}
+
+// storedBytes is the size of every message in the fake storage channels:
+// what Telegram holds, encryption overhead included.
+func storedBytes(s *gramdavtest.Server) float64 {
+	var n int
+	for _, m := range storedMessages(s) {
+		n += len(m)
+	}
+	return float64(n)
+}
+
+func TestMetricsCountWhatEachWorkerUploadedTodayAgainstItsDailyCapAndEveryByteTransferred(t *testing.T) {
+	s, alice, _ := startWithStorage(t, gramdavtest.WithConfig(func(c *config.Config) {
+		c.Worker.DailyCap = 50 << 30
+		c.Workers = map[string]config.WorkerOverride{"w2": {DailyCap: 7 << 30}}
+	}))
+	m := scrape(t, s)
+	expectMetric(t, m, 50<<30, "gramdav_worker_daily_cap_bytes", "worker", "w1")
+	expectMetric(t, m, 7<<30, "gramdav_worker_daily_cap_bytes", "worker", "w2")
+	for _, name := range []string{"gramdav_worker_uploaded_today_bytes", "gramdav_worker_uploaded_bytes_total", "gramdav_worker_downloaded_bytes_total"} {
+		if got := m.sumOver(t, name, "w1", "w2"); got != 0 {
+			t.Errorf("before any transfer, %s adds up to %v", name, got)
+		}
+	}
+
+	data := randomBytes(11, 5<<20+999)
+	putFile(t, s, alice, "film.mkv", data)
+	stored := storedBytes(s)
+
+	m = scrape(t, s)
+	if got := m.sumOver(t, "gramdav_worker_uploaded_today_bytes", "w1", "w2"); got != stored {
+		t.Errorf("the Workers uploaded %v bytes today, say the metrics; Telegram holds %v", got, stored)
+	}
+	if got := m.sumOver(t, "gramdav_worker_uploaded_bytes_total", "w1", "w2"); got != stored {
+		t.Errorf("the Workers uploaded %v bytes in all, say the metrics; Telegram holds %v", got, stored)
+	}
+
+	_, body, err := get(t, s, alice, davPath("alice", "film.mkv"), nil)
+	if err != nil || !bytes.Equal(body, data) {
+		t.Fatalf("GET film.mkv: %d bytes, err %v", len(body), err)
+	}
+	m = scrape(t, s)
+	if got := m.sumOver(t, "gramdav_worker_downloaded_bytes_total", "w1", "w2"); got != stored {
+		t.Errorf("the Workers downloaded %v bytes to read the file, say the metrics; it is %v bytes in Telegram", got, stored)
+	}
 }

@@ -21,6 +21,7 @@ type Manager struct {
 
 	mu      sync.Mutex
 	workers map[int64]*Worker // active and connected, by ID
+	traffic map[int64]*trafficCounters
 	closed  bool
 }
 
@@ -75,7 +76,7 @@ func Open(ctx context.Context, d Deps) (*Manager, error) {
 			return nil, err
 		}
 	}
-	m := &Manager{d: d, workers: map[int64]*Worker{}}
+	m := &Manager{d: d, workers: map[int64]*Worker{}, traffic: map[int64]*trafficCounters{}}
 	m.Refresh(ctx)
 	return m, nil
 }
@@ -163,7 +164,7 @@ func (m *Manager) connect(ctx context.Context, i Info) {
 		return
 	}
 	w.mu.Lock()
-	w.client = c
+	w.client = countingClient{Client: c, c: m.trafficOf(w.ID)}
 	lost := w.lost
 	w.mu.Unlock()
 	m.mu.Lock()

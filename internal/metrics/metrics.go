@@ -13,15 +13,17 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"gramdav/internal/config"
+	"gramdav/internal/schedule"
 	"gramdav/internal/worker"
 )
 
 // Sources are where the metrics come from: the parts of a running serve.
 type Sources struct {
-	Pool    *pgxpool.Pool
-	Config  config.Config
-	Workers *worker.Manager
-	Log     *slog.Logger
+	Pool     *pgxpool.Pool
+	Config   config.Config
+	Workers  *worker.Manager
+	Schedule *schedule.Scheduler
+	Log      *slog.Logger
 }
 
 // Handler serves the metrics.
@@ -42,6 +44,15 @@ func Handler(src Sources) http.Handler {
 
 // collect computes every metric.
 func (src Sources) collect(ctx context.Context) ([]*family, error) {
+	workers, err := src.workers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return workers, nil
+}
+
+// workers are the metrics of each Worker.
+func (src Sources) workers(ctx context.Context) ([]*family, error) {
 	infos, err := worker.List(ctx, src.Pool, src.Config)
 	if err != nil {
 		return nil, err
@@ -50,8 +61,18 @@ func (src Sources) collect(ctx context.Context) ([]*family, error) {
 	for _, w := range src.Workers.Workers() {
 		connected[w.ID] = true
 	}
+	states := src.Schedule.States()
+	traffic := src.Workers.Traffic()
+
 	state := gauge("gramdav_worker_state",
-		"Whether the Worker is in this state (1) or not (0): connected (in use), disconnected (active, but not connected to Telegram; retried every 10 minutes) or disabled (its authorization was lost; log it in again).")
+		"Whether the Worker is in this state (1) or not (0): connected (in use), disconnected (active, but not connected to Telegram; tried again at every Worker refresh) or disabled (its Telegram authorization was lost; log it in again).")
+	today := gauge("gramdav_worker_uploaded_today_bytes",
+		"Bytes the Worker uploaded today (a day in worker.daily_cap_timezone) as its daily cap counts them: encryption overhead included, counted when a slice is done.")
+	dailyCap := gauge("gramdav_worker_daily_cap_bytes", "The Worker's daily cap (worker.daily_cap).")
+	uploaded := counter("gramdav_worker_uploaded_bytes_total",
+		"Bytes of upload parts Telegram accepted from the Worker since serve started; its rate is the Worker's upload speed.")
+	downloaded := counter("gramdav_worker_downloaded_bytes_total",
+		"Bytes Telegram returned to the Worker's block requests since serve started, requests sent again included; its rate is the Worker's download speed.")
 	for _, i := range infos {
 		now := "disabled"
 		switch {
@@ -64,9 +85,13 @@ func (src Sources) collect(ctx context.Context) ([]*family, error) {
 		for _, s := range []string{"connected", "disconnected", "disabled"} {
 			state.add(boolValue(s == now), "worker", i.Name, "state", s)
 		}
+		today.add(float64(states[i.ID].UploadedToday), "worker", i.Name)
+		dailyCap.add(float64(src.Config.DailyCap(i.Name)), "worker", i.Name)
+		uploaded.add(float64(traffic[i.ID].Uploaded), "worker", i.Name)
+		downloaded.add(float64(traffic[i.ID].Downloaded), "worker", i.Name)
 	}
 	return []*family{
 		gauge("gramdav_workers_connected", "Workers connected to Telegram and in use.").add(float64(len(connected))),
-		state,
+		state, today, dailyCap, uploaded, downloaded,
 	}, nil
 }
