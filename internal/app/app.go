@@ -23,6 +23,7 @@ import (
 	"gramdav/internal/content"
 	"gramdav/internal/credential"
 	"gramdav/internal/db"
+	"gramdav/internal/integrity"
 	"gramdav/internal/masterkey"
 	"gramdav/internal/telegram"
 	"gramdav/internal/telegram/gotd"
@@ -175,6 +176,12 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 			http.Error(w, "database unavailable", http.StatusServiceUnavailable)
 			return
 		}
+		damaged, err := integrity.CountDamaged(ctx, pool)
+		if err != nil {
+			log.Warn("health check: count damaged files", "err", err)
+			http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprintln(w, "ok")
 		fmt.Fprintf(w, "workers connected: %d\n", len(workers.Workers()))
@@ -183,6 +190,7 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 				fmt.Fprintf(w, "worker %s disabled since %s: %s\n", i.Name, i.DisabledAt.UTC().Format(time.RFC3339), i.DisabledReason)
 			}
 		}
+		fmt.Fprintf(w, "damaged files: %d\n", damaged)
 	})
 	return &Server{pool: pool, log: log, handler: mux, workers: workers, content: contents, stop: stop, done: done}, nil
 }

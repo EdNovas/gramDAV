@@ -198,3 +198,35 @@ func TestCheckWaitsOutAFloodWaitAndFilesStayReadableMeanwhile(t *testing.T) {
 	}
 	expectDamaged(t, s, map[string]map[string]string{"/gone.bin": {"LOST": "1"}})
 }
+
+func TestHealthReportsTheNumberOfDamagedFiles(t *testing.T) {
+	s, alice, _ := startWithStorage(t)
+	a := putFile(t, s, alice, "a.bin", randomBytes(1, 1000))
+	b := putFile(t, s, alice, "b.bin", randomBytes(2, 1000))
+	putFile(t, s, alice, "c.bin", randomBytes(3, 1000))
+	damagedLine := func() string {
+		t.Helper()
+		health := s.Do(t, "GET", "/healthz", nil, nil, "")
+		expectStatus(t, health, http.StatusOK, "GET /healthz")
+		for _, line := range strings.Split(health.Body, "\n") {
+			if strings.HasPrefix(line, "damaged files:") {
+				return line
+			}
+		}
+		t.Fatalf("/healthz has no damaged files line:\n%s", health.Body)
+		return ""
+	}
+	if got := damagedLine(); got != "damaged files: 0" {
+		t.Errorf("before any loss /healthz says %q", got)
+	}
+	s.Telegram.DeleteMessage(a[0].channel, a[0].id)
+	s.Telegram.DeleteMessage(b[0].channel, b[0].id)
+
+	if _, err := s.CLI(t, "check"); err != nil {
+		t.Fatalf("gramdav check: %v", err)
+	}
+
+	if got := damagedLine(); got != "damaged files: 2" {
+		t.Errorf("after the check /healthz says %q, want 2 damaged files", got)
+	}
+}
