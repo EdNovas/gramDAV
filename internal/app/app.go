@@ -242,6 +242,7 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprintln(w, "ok")
+		fmt.Fprintln(w, "database: ok")
 		fmt.Fprintf(w, "workers connected: %d\n", len(workers.Workers()))
 		for _, i := range infos {
 			if !i.Active() {
