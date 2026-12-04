@@ -47,6 +47,9 @@ Commands:
   channel sync                 make every active Worker a member and admin of
                                every storage channel; run it after adding a Worker
   channel list                 list storage channels
+  check                        check now that every slice message is still in its
+                               storage channel (serve also does this periodically)
+  damaged                      list damaged files: files with a lost slice
 
 Every command takes -config PATH (default $GRAMDAV_CONFIG, else ` + DefaultConfigPath + `).
 `
@@ -104,6 +107,10 @@ func (e Env) Run(ctx context.Context, args []string) error {
 		return c.worker(ctx, rest)
 	case "channel":
 		return c.channel(ctx, rest)
+	case "check":
+		return c.check(ctx, rest)
+	case "damaged":
+		return c.damaged(ctx, rest)
 	case "help":
 		fmt.Fprint(stdout, usage)
 		return nil

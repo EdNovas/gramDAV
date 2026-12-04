@@ -1,0 +1,117 @@
+package e2e
+
+import (
+	"cmp"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+
+	"gramdav/internal/gramdavtest"
+)
+
+// sliceMessage is a message in a fake storage channel.
+type sliceMessage struct {
+	channel int64
+	id      int
+}
+
+// allMessages returns every live message in the fake storage channels.
+func allMessages(s *gramdavtest.Server) map[sliceMessage]bool {
+	all := map[sliceMessage]bool{}
+	for _, ch := range s.Telegram.Channels() {
+		for _, m := range s.Telegram.Messages(ch.ID) {
+			all[sliceMessage{ch.ID, m.ID}] = true
+		}
+	}
+	return all
+}
+
+// putFile PUTs data to p as cred and returns the messages that hold its
+// slices, in slice order (slices are uploaded one after the other, so
+// message IDs grow with the slice number).
+func putFile(t *testing.T, s *gramdavtest.Server, cred gramdavtest.Credential, p string, data []byte) []sliceMessage {
+	t.Helper()
+	before := allMessages(s)
+	expectStatus(t, s.Do(t, "PUT", davPath(cred.Name, p), &cred, nil, string(data)), http.StatusCreated, "PUT "+p)
+	var added []sliceMessage
+	for m := range allMessages(s) {
+		if !before[m] {
+			added = append(added, m)
+		}
+	}
+	slices.SortFunc(added, func(a, b sliceMessage) int {
+		return cmp.Or(cmp.Compare(a.channel, b.channel), cmp.Compare(a.id, b.id))
+	})
+	return added
+}
+
+// damagedRows runs `gramdav damaged` and returns its rows keyed by column
+// header.
+func damagedRows(t *testing.T, s *gramdavtest.Server) []map[string]string {
+	t.Helper()
+	out, err := s.CLI(t, "damaged")
+	if err != nil {
+		t.Fatalf("gramdav damaged: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	header := columnSep.Split(strings.TrimSpace(lines[0]), -1)
+	if header[0] != "PATH" {
+		t.Fatalf("gramdav damaged printed no table header:\n%s", out)
+	}
+	var rows []map[string]string
+	for _, line := range lines[1:] {
+		fields := columnSep.Split(strings.TrimSpace(line), -1)
+		row := map[string]string{}
+		for i, h := range header {
+			if i < len(fields) {
+				row[h] = fields[i]
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// expectDamaged checks that `gramdav damaged` lists exactly the files in
+// want (path -> columns).
+func expectDamaged(t *testing.T, s *gramdavtest.Server, want map[string]map[string]string) {
+	t.Helper()
+	rows := damagedRows(t, s)
+	if len(rows) != len(want) {
+		t.Errorf("gramdav damaged lists %d files, want %d: %v", len(rows), len(want), rows)
+	}
+	for _, r := range rows {
+		cols, ok := want[r["PATH"]]
+		if !ok {
+			t.Errorf("gramdav damaged lists %s, which is not damaged (row %v)", r["PATH"], r)
+			continue
+		}
+		expectRow(t, r, cols)
+	}
+}
+
+func TestCheckFindsAGoneSliceMessageAndDamagedListsItsFile(t *testing.T) {
+	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize))
+	expectStatus(t, s.Do(t, "MKCOL", davPath("alice", "media"), &alice, nil, ""), http.StatusCreated, "MKCOL media")
+	film := putFile(t, s, alice, "media/film.mkv", randomBytes(1, 3*testSliceSize-5))
+	putFile(t, s, alice, "media/other.bin", randomBytes(2, 1000))
+	if len(film) != 3 {
+		t.Fatalf("film.mkv went into %d messages, want 3", len(film))
+	}
+	s.Telegram.DeleteMessage(film[1].channel, film[1].id)
+	expectDamaged(t, s, nil)
+
+	out, err := s.CLI(t, "check")
+
+	if err != nil {
+		t.Fatalf("gramdav check: %v", err)
+	}
+	if !strings.Contains(out, "4 slice messages") || !strings.Contains(out, "1 damaged file") {
+		t.Errorf("gramdav check printed %q, want it to tell 4 slice messages checked and 1 damaged file", out)
+	}
+	expectDamaged(t, s, map[string]map[string]string{
+		"/media/film.mkv": {"SIZE": fmt.Sprint(3*testSliceSize - 5), "SLICES": "3", "LOST": "2"},
+	})
+}

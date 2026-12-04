@@ -34,6 +34,9 @@ const (
 	LockMigrate int64 = 0x6772616d_00000001
 	// LockTree serializes moves and deletes in the directory tree.
 	LockTree int64 = 0x6772616d_00000002
+	// LockIntegrity is held by the integrity check that is running, so that
+	// `gramdav check` and serve's periodic check never run at once.
+	LockIntegrity int64 = 0x6772616d_00000009
 )
 
 // Options tune the connection pool.
