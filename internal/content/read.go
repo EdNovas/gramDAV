@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"gramdav/internal/channel"
+	"gramdav/internal/integrity"
 	"gramdav/internal/telegram"
 	"gramdav/internal/tree"
 	"gramdav/internal/worker"
@@ -197,6 +198,16 @@ func (f *File) reader(id int64) (*worker.Worker, telegram.Channel, error) {
 	return w, tc, nil
 }
 
+// markLost records that the message at loc is gone, which makes its file
+// damaged (ticket 09), even if the client has gone away meanwhile.
+func (s *Store) markLost(ctx context.Context, loc tree.Location, channelTitle string) {
+	s.o.Log.Warn("slice message gone from its storage channel; its file is damaged (see `gramdav damaged`)",
+		"channel", channelTitle, "message", loc.MessageID)
+	if err := integrity.MarkLost(context.WithoutCancel(ctx), s.o.Pool, loc); err != nil {
+		s.o.Log.Error("recording a lost slice failed", "err", err)
+	}
+}
+
 // document returns the document of the message at loc as w sees it,
 // fetching the message unless it is cached.
 func (f *File) document(ctx context.Context, w *worker.Worker, tc telegram.Channel, loc tree.Location) (telegram.Document, error) {
@@ -208,6 +219,7 @@ func (f *File) document(ctx context.Context, w *worker.Worker, tc telegram.Chann
 		return telegram.Document{}, fmt.Errorf("Worker %s: fetch message %d of channel %q: %w", w.Name, loc.MessageID, f.channels[loc.ChannelID].Title, err)
 	}
 	if len(msgs) != 1 || msgs[0].Document == nil {
+		f.s.markLost(ctx, loc, f.channels[loc.ChannelID].Title)
 		return telegram.Document{}, fmt.Errorf("message %d of channel %q: %w", loc.MessageID, f.channels[loc.ChannelID].Title, ErrSliceLost)
 	}
 	f.docs[loc] = *msgs[0].Document

@@ -25,6 +25,7 @@ import (
 	"gramdav/internal/channel"
 	"gramdav/internal/db"
 	"gramdav/internal/telegram"
+	"gramdav/internal/tree"
 	"gramdav/internal/worker"
 )
 
@@ -204,6 +205,18 @@ func (c *Checker) member(ch channel.Channel, skip map[int64]bool) *worker.Worker
 		if _, ok := ch.For(w.ID); ok && !skip[w.ID] {
 			return w
 		}
+	}
+	return nil
+}
+
+// MarkLost records that the message at loc is gone from its channel, or
+// holds no document, as a read found. The next check confirms it, or
+// unmarks it if the message is there after all.
+func MarkLost(ctx context.Context, pool *pgxpool.Pool, loc tree.Location) error {
+	_, err := pool.Exec(ctx, "UPDATE slice_locations SET lost_at = now() WHERE channel_id = $1 AND message_id = $2 AND lost_at IS NULL",
+		loc.ChannelID, loc.MessageID)
+	if err != nil {
+		return fmt.Errorf("mark message %d of storage channel %d lost: %w", loc.MessageID, loc.ChannelID, err)
 	}
 	return nil
 }

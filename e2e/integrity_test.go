@@ -140,3 +140,13 @@ func TestReadingADamagedFileFailsAndOtherFilesStillRead(t *testing.T) {
 		t.Errorf("GET of an intact file: status %d, %d bytes; want 200 and its %d bytes", got.Status, len(got.Body), len(other))
 	}
 }
+
+func TestReadFindingASliceMessageGoneMarksTheFileDamaged(t *testing.T) {
+	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize))
+	film := putFile(t, s, alice, "film.mkv", randomBytes(1, 2*testSliceSize))
+	s.Telegram.DeleteMessage(film[0].channel, film[0].id)
+
+	expectStatus(t, s.Do(t, "GET", davPath("alice", "film.mkv"), &alice, nil, ""), http.StatusGone, "GET of a file whose slice is gone")
+
+	expectDamaged(t, s, map[string]map[string]string{"/film.mkv": {"SLICES": "2", "LOST": "1"}})
+}
