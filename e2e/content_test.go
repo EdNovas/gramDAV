@@ -175,6 +175,50 @@ func TestPutAnswers503WhenTelegramConfirmsTooLateAndLeavesNoOrphan(t *testing.T)
 	eventually(t, "the late slice is deleted again", func() bool { return deletes.Load() > 0 && messageCount(s) == 1 })
 }
 
+func TestNewFilesGoToTheLeastUsedChannelThatIsNotFull(t *testing.T) {
+	s := gramdavtest.Start(t, gramdavtest.WithWorkers("w1"),
+		gramdavtest.WithConfig(func(c *config.Config) { c.Channels.MaxMessages = 2 }))
+	alice := s.AddCredential(t, "alice", false)
+	put := func(name string, size int) gramdavtest.Response {
+		t.Helper()
+		return s.Do(t, "PUT", davPath("alice", name), &alice, nil, string(randomBytes(uint64(size), size)))
+	}
+	// messages returns how many messages each of w1's two channels holds,
+	// the fuller one first.
+	messages := func() [2]int {
+		t.Helper()
+		var n []int
+		for _, ch := range s.Telegram.Channels() {
+			n = append(n, len(s.Telegram.Messages(ch.ID)))
+		}
+		if len(n) != 2 {
+			t.Fatalf("Telegram has %d channels, want 2", len(n))
+		}
+		return [2]int{max(n[0], n[1]), min(n[0], n[1])}
+	}
+	expectStatus(t, put("big", 100<<10), http.StatusCreated, "PUT big")
+	expectStatus(t, put("small1", 10), http.StatusCreated, "PUT small1")
+	expectStatus(t, put("small2", 10), http.StatusCreated, "PUT small2")
+	// small1 and small2 went to the channel without the big file, which is
+	// now full although it still holds fewer bytes.
+	if got := messages(); got != [2]int{2, 1} {
+		t.Fatalf("messages per channel = %v, want [2 1]", got)
+	}
+
+	expectStatus(t, put("small3", 10), http.StatusCreated, "PUT small3")
+
+	if got := messages(); got != [2]int{2, 2} {
+		t.Errorf("messages per channel = %v, want [2 2]: small3 should have gone to the channel holding the big file", got)
+	}
+	for _, r := range listRows(t, s, "channel") {
+		expectRow(t, r, map[string]string{"WRITABLE": "no", "MESSAGES": "2"})
+	}
+	expectStatus(t, put("small4", 10), http.StatusInsufficientStorage, "PUT when every channel is full")
+	if exists(t, s, alice, "small4") {
+		t.Error("the refused PUT created small4")
+	}
+}
+
 func TestReadSurvivesFileReferencesExpiringMidway(t *testing.T) {
 	s, _, rc := startWithStorage(t, withSliceSize(testSliceSize))
 	data := randomBytes(3, 3*testSliceSize)
