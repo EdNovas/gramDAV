@@ -2,12 +2,18 @@ package e2e
 
 import (
 	"crypto/sha1"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"gramdav/internal/gramdavtest"
@@ -92,6 +98,55 @@ func TestRcloneUploadsALargeFileInChunksThroughASpoolOfAtMostTwoSlices(t *testin
 	}
 	if p == 0 || p > 2*testSliceSize {
 		t.Errorf("the spool held at most %d bytes during the upload, want some and at most two slices (%d bytes)", p, 2*testSliceSize)
+	}
+	expectEmptySpool(t, s)
+}
+
+// isChunkPut reports whether r sends a chunk of a chunked upload.
+func isChunkPut(r *http.Request) bool {
+	return r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/dav/uploads/")
+}
+
+// brokenChunk makes the first chunk PUT break off after half of its body
+// has reached gramDAV, as when the connection fails, and the client get a
+// 500. Later chunks go through. It counts chunk PUTs.
+type brokenChunk struct {
+	broke atomic.Bool
+	puts  atomic.Int64
+}
+
+func (b *brokenChunk) middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isChunkPut(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		b.puts.Add(1)
+		if b.broke.Swap(true) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		body := r.Body
+		r.Body = io.NopCloser(io.MultiReader(io.LimitReader(body, r.ContentLength/2), iotest.ErrReader(errors.New("connection reset"))))
+		next.ServeHTTP(httptest.NewRecorder(), r)
+		io.Copy(io.Discard, body)
+		http.Error(w, "injected failure", http.StatusInternalServerError)
+	})
+}
+
+func TestAChunkWhoseFirstAttemptBreaksOffIsSentAgainAndTheUploadSucceeds(t *testing.T) {
+	var broken brokenChunk
+	s, _, rc := startWithStorage(t, withSliceSize(testSliceSize), gramdavtest.WithMiddleware(broken.middleware))
+	local := writeLocal(t, map[string][]byte{"big.bin": randomBytes(5, chunkedSize)})
+
+	rc.MustRun(t, "copy", local, "alice:media", "--low-level-retries", "3")
+
+	rc.MustRun(t, "check", "--download", local, "alice:media")
+	if got := broken.puts.Load(); got != 3 {
+		t.Errorf("rclone sent %d chunk PUTs, want both chunks and the broken one again", got)
+	}
+	if got, want := messageCount(s), slicesOf(chunkedSize); got != want {
+		t.Errorf("storage channels hold %d messages, want one per slice: %d", got, want)
 	}
 	expectEmptySpool(t, s)
 }

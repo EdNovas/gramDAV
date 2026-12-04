@@ -69,6 +69,7 @@ type options struct {
 	workerRefresh time.Duration
 	clientWait    time.Duration
 	purgeInterval time.Duration
+	middleware    func(http.Handler) http.Handler
 	workers       []string
 }
 
@@ -104,6 +105,12 @@ func WithWorkers(names ...string) Option {
 // period is over every d (hourly in production).
 func WithPurgeInterval(d time.Duration) Option {
 	return func(o *options) { o.purgeInterval = d }
+}
+
+// WithMiddleware wraps the server's HTTP handler with mw, which sees every
+// request first, to inject faults between client and server.
+func WithMiddleware(mw func(http.Handler) http.Handler) Option {
+	return func(o *options) { o.middleware = mw }
 }
 
 // Clock is a clock that runs with the real one and that a test can move
@@ -172,6 +179,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 		ClientWait:    o.clientWait,
 		Now:           s.Clock.Now,
 		PurgeInterval: o.purgeInterval,
+		Middleware:    o.middleware,
 	}
 	t.Cleanup(func() {
 		if s.stop != nil {

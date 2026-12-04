@@ -57,6 +57,9 @@ type Options struct {
 	// PurgeInterval is how often serve purges content whose retention
 	// period is over; default DefaultPurgeInterval.
 	PurgeInterval time.Duration
+	// Middleware, if set, wraps the HTTP handler. Tests inject faults
+	// between client and server with it.
+	Middleware func(http.Handler) http.Handler
 }
 
 // DefaultWorkerRefresh is the default of Options.WorkerRefresh.
@@ -226,7 +229,11 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		fmt.Fprintln(w, backups.Status())
 		fmt.Fprintf(w, "damaged files: %d\n", damaged)
 	})
-	return &Server{pool: pool, log: log, handler: mux, workers: workers, content: contents, stop: stop, bg: &bg}, nil
+	var handler http.Handler = mux
+	if opts.Middleware != nil {
+		handler = opts.Middleware(mux)
+	}
+	return &Server{pool: pool, log: log, handler: handler, workers: workers, content: contents, stop: stop, bg: &bg}, nil
 }
 
 // Handler returns the HTTP handler for the WebDAV and health endpoints.
