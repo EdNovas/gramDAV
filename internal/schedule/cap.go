@@ -15,8 +15,9 @@ import (
 // memory and in the worker_uploads table, so that a restart keeps the
 // count. A day is a calendar day in config worker.daily_cap_timezone.
 //
-// The cap is soft: slices go to Workers under their cap first, but when
-// every Worker is over it, uploads in progress and plain PUTs go on with
+// The cap is soft: slices go to Workers under their cap, also when that
+// means waiting for one to be free, but when every Worker that is not
+// flood-waited is over it, uploads in progress and plain PUTs go on with
 // them; only new chunked uploads are refused ([Scheduler.CapReached]).
 
 // today returns the current day: its date at midnight UTC.

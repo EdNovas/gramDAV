@@ -80,8 +80,9 @@ pg_dump = "pg_dump"
 # it only affects new files.
 slice_size = "1 GiB"
 # How many slices a Worker uploads at once. Each slice of an upload goes to a
-# Worker that is free, not told by Telegram to wait (flood wait), and below
-# its daily cap if one is.
+# Worker that is not told by Telegram to wait (flood wait) and below its
+# daily cap, waiting for one to be free; to a Worker over its cap only when
+# no other is left.
 concurrent_uploads = 1
 # How much a Worker uploads in a day, counted as uploaded to Telegram. This
 # is a guess at what Telegram tolerates; it publishes no limit. The cap is

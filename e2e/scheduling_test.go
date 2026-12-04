@@ -237,6 +237,47 @@ func TestAWorkerWithSmallerSlicesThatTakesOverCutsTheSpooledSliceSmaller(t *test
 	}
 }
 
+func TestSlicesWaitForABusyWorkerUnderItsDailyCapAndGoToACappedOneOnlyWhenNoneIsLeft(t *testing.T) {
+	s, alice, rc := startWithStorage(t, gramdavtest.WithConfig(func(c *config.Config) {
+		c.Workers = map[string]config.WorkerOverride{"w1": {DailyCap: 1}}
+	}))
+	// The first file goes to w1, the first Worker by name, and takes it over
+	// its cap.
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "first.bin"), &alice, nil, "first"), http.StatusCreated, "PUT first.bin")
+	from := time.Now()
+	var floodNext atomic.Bool
+	calls := logCalls(s, func(c fake.Call) error {
+		if isUpload(c) && c.Phone == s.Phone("w2") && floodNext.CompareAndSwap(true, false) {
+			return &telegram.FloodWaitError{Duration: 10 * time.Minute}
+		}
+		return nil
+	})
+	watchPostings(s, 200*time.Millisecond)
+	files := map[string][]byte{}
+	for i := range 3 {
+		files[fmt.Sprintf("f%d.bin", i)] = randomBytes(uint64(i), 100<<10)
+	}
+	local := writeLocal(t, files)
+
+	rc.MustRun(t, "copy", local, "alice:dir", "--transfers", "3")
+
+	rc.MustRun(t, "check", "--download", local, "alice:dir")
+	for _, c := range calls.by(s.Phone("w1"), from) {
+		if c.method == fake.MethodSaveFilePart || c.method == fake.MethodSendDocument {
+			t.Errorf("w1, over its daily cap, was asked to %s while w2, under it, was only busy", c.method)
+			break
+		}
+	}
+
+	// Once w2 must wait 10 minutes, w1 takes the slices, over its cap.
+	floodNext.Store(true)
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "last.bin"), &alice, nil, "last"), http.StatusCreated,
+		"PUT while the only Worker under its daily cap is flood-waited")
+	if floodNext.Load() {
+		t.Error("w2 was not asked to upload last.bin, want it to get the slice first")
+	}
+}
+
 func TestOnceEveryWorkerReachedItsDailyCapNewChunkedUploadsGet503WhilePlainPutsGoOnAndCount(t *testing.T) {
 	const zone = "Asia/Shanghai" // UTC+8: its midnight is not UTC's
 	s, alice, rc := startWithStorage(t, gramdavtest.WithConfig(func(c *config.Config) {

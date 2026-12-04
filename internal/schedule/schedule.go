@@ -2,10 +2,11 @@
 // 调度; spec: 限速与调度).
 //
 // Uploads ask for a [Slot] per slice ([Scheduler.Upload]): a Worker that is
-// connected, a member of the storage channel, not flood-waited, and below
-// its number of concurrent uploads (config worker.concurrent_uploads),
-// preferably one below its daily cap (cap.go), else the first by name.
-// When there is none, Upload waits.
+// connected, a member of the storage channel, not flood-waited, below its
+// daily cap (cap.go) and below its number of concurrent uploads (config
+// worker.concurrent_uploads); when all such Workers are busy, Upload waits
+// for one. Workers over their daily cap take slices only when no Worker
+// under it is left that is not flood-waited.
 //
 // Reads ask for a [ReadStream] per GET (read.go): Workers that serve fewer
 // read streams than their config worker.read_streams; a stream waits for
@@ -219,10 +220,14 @@ type UploadOptions struct {
 	Skip []*worker.Worker
 }
 
-// Upload returns a slot to upload a slice to ch with. It waits while every
-// Worker that is a member of ch is busy or flood-waited, until ctx ends;
-// ctx also ends the slot's waits in place. Without a connected member it
-// fails at once with ErrNoWorker.
+// Upload returns a slot to upload a slice to ch with (see pickLocked for
+// which Worker). It waits while every Worker that may take the slice is
+// busy, until ctx ends; ctx also ends the slot's waits in place. Without a
+// connected member it fails at once with ErrNoWorker.
+//
+// Only uploads that may exceed the daily cap ask for slots: chunked uploads
+// begun before every Worker reached it (new ones are refused: CapReached),
+// and plain PUTs, which the cap does not limit (spec).
 func (s *Scheduler) Upload(ctx context.Context, ch channel.Channel, o UploadOptions) (*Slot, error) {
 	var deadline <-chan time.Time
 	if o.MaxWait > 0 {
@@ -270,28 +275,39 @@ func (s *Scheduler) Upload(ctx context.Context, ch channel.Channel, o UploadOpti
 }
 
 // pickLocked returns the Worker of members that takes the next slice, or
-// nil if all are busy or flood-waited: of the free ones, those below their
-// daily cap first, then those with fewer slices in progress, then by name.
+// nil if the slice must wait. The Workers that are not flood-waited and
+// below their daily cap take every slice: when all of them are busy, the
+// slice waits for one rather than going to a Worker over its cap. Only
+// when there is no such Worker at all do Workers over their cap take
+// slices (spec: uploads already begun may exceed the cap). Of those that
+// may, a free one with the fewest slices in progress takes it, then the
+// first by name.
 func (s *Scheduler) pickLocked(members []*worker.Worker, now, today time.Time) *worker.Worker {
-	var free []*worker.Worker
+	var under, capped []*worker.Worker
 	for _, w := range members {
-		st := s.stateLocked(w)
-		if st.uploading < s.o.Config.ConcurrentUploads(w.Name) && !st.floodUntil.After(now) {
+		switch {
+		case s.stateLocked(w).floodUntil.After(now):
+		case s.cappedLocked(w, today):
+			capped = append(capped, w)
+		default:
+			under = append(under, w)
+		}
+	}
+	may := under
+	if len(under) == 0 {
+		may = capped
+	}
+	var free []*worker.Worker
+	for _, w := range may {
+		if s.stateLocked(w).uploading < s.o.Config.ConcurrentUploads(w.Name) {
 			free = append(free, w)
 		}
 	}
 	if len(free) == 0 {
 		return nil
 	}
-	capped := func(w *worker.Worker) int {
-		if s.cappedLocked(w, today) {
-			return 1
-		}
-		return 0
-	}
 	slices.SortStableFunc(free, func(a, b *worker.Worker) int {
 		return cmp.Or(
-			cmp.Compare(capped(a), capped(b)),
 			cmp.Compare(s.stateLocked(a).uploading, s.stateLocked(b).uploading),
 			strings.Compare(a.Name, b.Name))
 	})
