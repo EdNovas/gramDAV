@@ -23,6 +23,8 @@ import (
 	"gramdav/internal/credential"
 	"gramdav/internal/db"
 	"gramdav/internal/masterkey"
+	"gramdav/internal/telegram"
+	"gramdav/internal/telegram/gotd"
 	"gramdav/internal/tree"
 	"gramdav/internal/webdav"
 )
@@ -34,6 +36,8 @@ type Options struct {
 	Logger *slog.Logger
 	// QueryTracer observes every database statement; see db.Options.
 	QueryTracer pgx.QueryTracer
+	// Telegram replaces real Telegram; tests set the in-memory fake.
+	Telegram telegram.Network
 }
 
 func (o Options) logger() *slog.Logger {
@@ -41,6 +45,15 @@ func (o Options) logger() *slog.Logger {
 		return o.Logger
 	}
 	return slog.Default()
+}
+
+// Network returns o.Telegram, or else real Telegram with the API credentials
+// in cfg.
+func (o Options) Network(cfg config.Config) (telegram.Network, error) {
+	if o.Telegram != nil {
+		return o.Telegram, nil
+	}
+	return gotd.New(cfg.Telegram.APIID, cfg.Telegram.APIHash, o.logger())
 }
 
 // Init creates the master key file and migrates the database. It refuses to

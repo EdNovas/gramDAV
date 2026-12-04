@@ -38,6 +38,15 @@ Commands:
                                add an access credential and print its password
   credential list              list access credentials
   credential remove NAME       remove an access credential
+  worker login NAME            log a Telegram user account in as a Worker (asks
+                               for phone number, login code and password)
+  worker list                  list Workers with their DC, Premium, slice size,
+                               upload limit and status
+  channel create               create storage channels: 2 per active Worker that
+                               has fewer, then run channel sync
+  channel sync                 make every active Worker a member and admin of
+                               every storage channel; run it after adding a Worker
+  channel list                 list storage channels
 
 Every command takes -config PATH (default $GRAMDAV_CONFIG, else ` + DefaultConfigPath + `).
 `
@@ -51,9 +60,23 @@ func usageErrorf(format string, args ...any) error {
 	return UsageError{msg: fmt.Sprintf(format, args...)}
 }
 
-// Run runs the gramdav command line in args (without the program name).
-// -config may come before the command or after it.
+// Run runs the gramdav command line in args (without the program name),
+// reading from os.Stdin. -config may come before the command or after it.
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	return Env{Stdin: os.Stdin, Stdout: stdout, Stderr: stderr}.Run(ctx, args)
+}
+
+// Env is what the command line runs with. Tests set App.Telegram to the
+// Telegram fake and Stdin to scripted answers.
+type Env struct {
+	Stdin          io.Reader
+	Stdout, Stderr io.Writer
+	App            app.Options
+}
+
+// Run runs the gramdav command line in args (without the program name).
+func (e Env) Run(ctx context.Context, args []string) error {
+	stdout, stderr := e.Stdout, e.Stderr
 	global := flag.NewFlagSet("gramdav", flag.ContinueOnError)
 	global.SetOutput(io.Discard)
 	cfgPath := global.String("config", defaultConfigPath(), "")
@@ -66,7 +89,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		fmt.Fprint(stderr, usage)
 		return usageErrorf("no command given")
 	}
-	c := command{cfgPath: *cfgPath, stdout: stdout, stderr: stderr}
+	c := command{cfgPath: *cfgPath, stdin: e.Stdin, stdout: stdout, stderr: stderr, app: e.App}
 	cmd, rest := args[0], args[1:]
 	switch cmd {
 	case "init":
@@ -77,6 +100,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return c.serve(ctx, rest)
 	case "credential":
 		return c.credential(ctx, rest)
+	case "worker":
+		return c.worker(ctx, rest)
+	case "channel":
+		return c.channel(ctx, rest)
 	case "help":
 		fmt.Fprint(stdout, usage)
 		return nil
@@ -95,7 +122,9 @@ func defaultConfigPath() string {
 // command holds what every subcommand shares.
 type command struct {
 	cfgPath        string
+	stdin          io.Reader
 	stdout, stderr io.Writer
+	app            app.Options
 }
 
 func (c command) flagSet(name string) (*flag.FlagSet, *string) {
@@ -168,8 +197,11 @@ func (c command) serve(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	log := slog.New(slog.NewTextHandler(c.stderr, nil))
-	srv, err := app.Open(ctx, cfg, app.Options{Logger: log})
+	opts := c.app
+	if opts.Logger == nil {
+		opts.Logger = slog.New(slog.NewTextHandler(c.stderr, nil))
+	}
+	srv, err := app.Open(ctx, cfg, opts)
 	if err != nil {
 		return err
 	}

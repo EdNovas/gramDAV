@@ -26,6 +26,42 @@ type Config struct {
 	Database      Database `toml:"database"`
 	HTTP          HTTP     `toml:"http"`
 	WebDAV        WebDAV   `toml:"webdav"`
+	Telegram      Telegram `toml:"telegram"`
+	// Worker holds the settings every Worker uses unless Workers overrides
+	// them for it.
+	Worker Worker `toml:"worker"`
+	// Workers overrides settings for single Workers, by Worker name.
+	Workers map[string]WorkerOverride `toml:"workers"`
+}
+
+// Telegram is the [telegram] section: the API credentials from
+// my.telegram.org that every Worker shares. They are needed to log in and to
+// serve with Workers, not for anything else.
+type Telegram struct {
+	APIID   int    `toml:"api_id"`
+	APIHash string `toml:"api_hash"`
+}
+
+// Worker is the [worker] section.
+type Worker struct {
+	// SliceSize is the size of the slices a Worker uploads, counted as
+	// uploaded to Telegram (encryption overhead included). A Worker whose
+	// Telegram upload limit is smaller uses its limit instead.
+	SliceSize Size `toml:"slice_size"`
+}
+
+// WorkerOverride is a [workers.NAME] section. Zero values mean "as in
+// [worker]".
+type WorkerOverride struct {
+	SliceSize Size `toml:"slice_size"`
+}
+
+// SliceSize is the configured slice size of the named Worker.
+func (c Config) SliceSize(worker string) Size {
+	if o := c.Workers[worker].SliceSize; o > 0 {
+		return o
+	}
+	return c.Worker.SliceSize
 }
 
 // Database is the [database] section.
@@ -49,7 +85,10 @@ type WebDAV struct {
 
 // Default returns the values used for keys a config file leaves out.
 func Default() Config {
-	return Config{HTTP: HTTP{Listen: "127.0.0.1:8080"}}
+	return Config{
+		HTTP:   HTTP{Listen: "127.0.0.1:8080"},
+		Worker: Worker{SliceSize: 1 << 30},
+	}
 }
 
 // Load reads and validates the config file at path.
@@ -100,6 +139,17 @@ func (c Config) validate() error {
 	}
 	if c.WebDAV.Quota <= 0 {
 		errs = append(errs, errors.New("webdav.quota is required and must be positive"))
+	}
+	if c.Telegram.APIID < 0 {
+		errs = append(errs, errors.New("telegram.api_id must not be negative"))
+	}
+	if c.Worker.SliceSize <= 0 {
+		errs = append(errs, errors.New("worker.slice_size must be positive"))
+	}
+	for name, o := range c.Workers {
+		if o.SliceSize < 0 {
+			errs = append(errs, fmt.Errorf("workers.%s.slice_size must not be negative", name))
+		}
 	}
 	return errors.Join(errs...)
 }

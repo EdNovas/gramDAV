@@ -32,6 +32,7 @@ import (
 	"gramdav/internal/app"
 	"gramdav/internal/cli"
 	"gramdav/internal/config"
+	"gramdav/internal/telegram/fake"
 	"gramdav/internal/testenv"
 )
 
@@ -43,8 +44,11 @@ type Server struct {
 	ConfigPath string
 	// Config is the loaded config.
 	Config config.Config
+	// Telegram is the fake Telegram the server and its command line use.
+	Telegram *fake.Telegram
 
 	statements statementCounter
+	logger     *slog.Logger
 }
 
 // Credential is an access credential with its password.
@@ -77,16 +81,19 @@ func Start(t testing.TB, opts ...Option) *Server {
 		opt(&o)
 	}
 	dir := t.TempDir()
-	cfg := config.Config{
-		MasterKeyFile: "master.key",
-		Database:      config.Database{URL: testenv.Database(t)},
-		HTTP:          config.HTTP{Listen: "127.0.0.1:0"},
-		WebDAV:        config.WebDAV{Quota: DefaultQuota},
-	}
+	cfg := config.Default()
+	cfg.MasterKeyFile = "master.key"
+	cfg.Database = config.Database{URL: testenv.Database(t)}
+	cfg.HTTP = config.HTTP{Listen: "127.0.0.1:0"}
+	cfg.WebDAV = config.WebDAV{Quota: DefaultQuota}
 	for _, f := range o.configure {
 		f(&cfg)
 	}
-	s := &Server{ConfigPath: filepath.Join(dir, "gramdav.toml")}
+	s := &Server{
+		ConfigPath: filepath.Join(dir, "gramdav.toml"),
+		Telegram:   fake.New(),
+		logger:     slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelDebug})),
+	}
 	if err := config.Write(s.ConfigPath, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -100,10 +107,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 	s.Config = loaded
 
 	ctx, cancel := context.WithCancel(context.Background())
-	srv, err := app.Open(ctx, loaded, app.Options{
-		Logger:      slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelDebug})),
-		QueryTracer: &s.statements,
-	})
+	srv, err := app.Open(ctx, loaded, app.Options{Logger: s.logger, QueryTracer: &s.statements, Telegram: s.Telegram})
 	if err != nil {
 		cancel()
 		t.Fatalf("start gramdav: %v", err)
@@ -127,12 +131,25 @@ func Start(t testing.TB, opts ...Option) *Server {
 	return s
 }
 
-// CLI runs a gramdav command against this server's config, for example
-// s.CLI(t, "credential", "list"). It returns standard output.
+// CLI runs a gramdav command against this server's config and fake
+// Telegram, for example s.CLI(t, "credential", "list"). It returns standard
+// output.
 func (s *Server) CLI(t testing.TB, args ...string) (string, error) {
 	t.Helper()
+	return s.CLIInput(t, "", args...)
+}
+
+// CLIInput is CLI with input as standard input.
+func (s *Server) CLIInput(t testing.TB, input string, args ...string) (string, error) {
+	t.Helper()
 	var stdout, stderr bytes.Buffer
-	err := cli.Run(context.Background(), append([]string{"-config", s.ConfigPath}, args...), &stdout, &stderr)
+	env := cli.Env{
+		Stdin:  strings.NewReader(input),
+		Stdout: &stdout,
+		Stderr: &stderr,
+		App:    app.Options{Logger: s.logger, Telegram: s.Telegram},
+	}
+	err := env.Run(context.Background(), append([]string{"-config", s.ConfigPath}, args...))
 	if err != nil {
 		t.Logf("gramdav %s: %v\n%s", strings.Join(args, " "), err, stderr.String())
 	}

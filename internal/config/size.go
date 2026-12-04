@@ -72,3 +72,18 @@ func (s *Size) UnmarshalText(text []byte) error {
 func (s Size) MarshalText() ([]byte, error) {
 	return []byte(strconv.FormatInt(int64(s), 10)), nil
 }
+
+// String writes the size in the largest binary unit that divides it, such as
+// "1 GiB" or "2000 MiB", for people.
+func (s Size) String() string {
+	units := []struct {
+		name string
+		n    int64
+	}{{"PiB", 1 << 50}, {"TiB", 1 << 40}, {"GiB", 1 << 30}, {"MiB", 1 << 20}, {"KiB", 1 << 10}}
+	for _, u := range units {
+		if s != 0 && int64(s)%u.n == 0 {
+			return strconv.FormatInt(int64(s)/u.n, 10) + " " + u.name
+		}
+	}
+	return strconv.FormatInt(int64(s), 10) + " B"
+}
