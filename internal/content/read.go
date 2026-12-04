@@ -1,12 +1,14 @@
 package content
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"maps"
+	"slices"
 	"sort"
+	"sync"
 	"time"
 
 	"gramdav/internal/channel"
@@ -21,25 +23,23 @@ import (
 // file reference expired, before it gives up (gotd's downloader uses 3 too).
 const maxRefreshes = 3
 
-// File is a file opened for reading. It is not safe for concurrent use.
+// maxAttempts is how many requests for one block may be in flight at once:
+// the first one and its resends.
+const maxAttempts = 3
+
+// Defaults of the read options (spec: 读取).
+const (
+	DefaultReadAhead   = 8
+	DefaultResendAfter = 3 * time.Second
+)
+
+// File is a file opened for reading.
 type File struct {
 	s        *Store
 	layout   tree.Layout
 	channels map[int64]channel.Channel
-	// readers holds the Worker reading each channel, chosen on first use.
-	readers map[int64]*worker.Worker
-	// docs caches the documents of the messages read so far, as the
-	// channel's reader sees them.
-	docs map[tree.Location]telegram.Document
 	// key decrypts FormatEncrypted content; nil for FormatPlain.
 	key *encryption.FileKey
-	// last is the block fetched last, which the next encrypted segment
-	// may need again.
-	last struct {
-		slice int
-		off   int64
-		data  []byte
-	}
 }
 
 // Open opens the file n for reading. It reads the content in the format
@@ -53,7 +53,7 @@ func (s *Store) Open(ctx context.Context, n tree.Node) (*File, error) {
 	if lost := l.LostSlices(); len(lost) > 0 {
 		return nil, fmt.Errorf("the file is damaged: slice %d of %d: %w", lost[0]+1, len(l.Slices), ErrSliceLost)
 	}
-	f := &File{s: s, layout: l, readers: map[int64]*worker.Worker{}, docs: map[tree.Location]telegram.Document{}}
+	f := &File{s: s, layout: l}
 	if len(l.Slices) == 0 {
 		return f, nil
 	}
@@ -75,32 +75,83 @@ func (s *Store) Open(ctx context.Context, n tree.Node) (*File, error) {
 // Size is the file's size in bytes.
 func (f *File) Size() int64 { return f.layout.Size }
 
-// Reader returns a reader of length bytes of the file starting at off. It
-// fetches the bytes block by block as they are read. It fails with
-// ErrSliceLost when a slice is gone, with an error wrapping
+// Reader returns a reader of length bytes of the file starting at off: a
+// read stream. It fetches the blocks the range needs ahead of the reading,
+// Options.ReadAhead at once, and delivers them in order. A block request
+// that takes longer than Options.ResendAfter is sent again, and the first
+// answer wins.
+//
+// It fails with ErrSliceLost when a slice is gone, with an error wrapping
 // encryption.ErrCorrupt when an encrypted segment does not authenticate
 // (before returning any of its bytes), and with Telegram's error (such as a
 // *telegram.FloodWaitError) when Telegram refuses.
 //
-// TODO(07): read ahead, resend slow requests, switch Workers on flood waits.
+// Close the Reader when done: that cancels the requests still in flight. It
+// is closed when ctx ends, too.
+//
+// TODO(07): switch Workers on flood waits.
 func (f *File) Reader(ctx context.Context, off, length int64) *Reader {
-	return &Reader{f: f, ctx: ctx, pos: off, end: min(off+length, f.layout.Size)}
+	r := &Reader{f: f, pos: off, end: min(off+length, f.layout.Size), docs: map[docKey]*docEntry{}, workers: map[int64]*worker.Worker{}}
+	r.ctx, r.stop = context.WithCancel(ctx)
+	if r.pos < r.end {
+		r.next, r.last, r.more = f.blockAt(r.pos), f.lastBlock(r.end), true
+	}
+	return r
 }
 
-// Reader reads a range of a File.
+// Reader reads a range of a File. Read and WriteTo must not be called
+// concurrently.
 type Reader struct {
 	f        *File
 	ctx      context.Context
+	stop     context.CancelFunc
 	pos, end int64
 	buf      []byte
+
+	// window holds the blocks being fetched ahead, in order, starting with
+	// the one being read.
+	window []*fetch
+	// next is the next block to fetch, if more; last is the range's last.
+	next, last blockKey
+	more       bool
+	// fetched counts the blocks fetched so far.
+	fetched int
+
+	mu sync.Mutex
+	// workers holds the Worker reading each channel, chosen on first use.
+	workers map[int64]*worker.Worker
+	// docs caches the documents of the messages read so far, as each
+	// Worker sees them.
+	docs map[docKey]*docEntry
+}
+
+// blockKey names a block: the aligned telegram.MaxGetFileLimit bytes at
+// off of slice's document.
+type blockKey struct {
+	slice int
+	off   int64
+}
+
+func (k blockKey) before(o blockKey) bool {
+	return k.slice < o.slice || k.slice == o.slice && k.off < o.off
+}
+
+// fetch is a block being fetched.
+type fetch struct {
+	key  blockKey
+	stop context.CancelFunc
+	done chan struct{}
+	data []byte
+	err  error
 }
 
 func (r *Reader) Read(p []byte) (int, error) {
 	if len(r.buf) == 0 {
 		if r.pos >= r.end {
+			r.Close()
 			return 0, io.EOF
 		}
-		b, err := r.f.block(r.ctx, r.pos, r.end)
+		b, err := r.block(r.pos, r.end)
 		if err != nil {
 			return 0, err
 		}
@@ -118,9 +169,10 @@ func (r *Reader) WriteTo(w io.Writer) (int64, error) {
 	for {
 		if len(r.buf) == 0 {
 			if r.pos >= r.end {
+				r.Close()
 				return total, nil
 			}
-			b, err := r.f.block(r.ctx, r.pos, r.end)
+			b, err := r.block(r.pos, r.end)
 			if err != nil {
 				return total, err
 			}
@@ -136,22 +188,25 @@ func (r *Reader) WriteTo(w io.Writer) (int64, error) {
 	}
 }
 
+// Close cancels the requests still in flight. Reading afterwards fails.
+func (r *Reader) Close() error {
+	r.stop()
+	return nil
+}
+
 // block returns the file's bytes from pos up to at most end, as far as one
 // block of the slice holding pos reaches (unencrypted), or as far as the
 // encryption segment holding pos reaches (encrypted).
-func (f *File) block(ctx context.Context, pos, end int64) ([]byte, error) {
-	slices := f.layout.Slices
-	i := sort.Search(len(slices), func(i int) bool { return slices[i].Offset+slices[i].Size > pos })
-	if i == len(slices) {
-		return nil, io.EOF
-	}
+func (r *Reader) block(pos, end int64) ([]byte, error) {
+	f := r.f
+	i := f.sliceAt(pos)
 	if f.key != nil {
-		return f.segment(ctx, i, pos, end)
+		return r.segment(i, pos, end)
 	}
-	sl := slices[i]
+	sl := f.layout.Slices[i]
 	inSlice := pos - sl.Offset
 	blockOff := inSlice / telegram.MaxGetFileLimit * telegram.MaxGetFileLimit
-	data, err := f.storedBlock(ctx, i, blockOff)
+	data, err := r.stored(blockKey{i, blockOff})
 	if err != nil {
 		return nil, err
 	}
@@ -159,11 +214,12 @@ func (f *File) block(ctx context.Context, pos, end int64) ([]byte, error) {
 }
 
 // segment returns the file's bytes from pos up to at most end, as far as
-// the encryption segment holding pos reaches, from slice i. It fetches the
+// the encryption segment holding pos reaches, from slice i. It takes the
 // blocks that hold the segment (one or two) and decrypts only that segment.
 // A segment that fails authentication is an error wrapping
 // encryption.ErrCorrupt: none of its bytes are returned.
-func (f *File) segment(ctx context.Context, i int, pos, end int64) ([]byte, error) {
+func (r *Reader) segment(i int, pos, end int64) ([]byte, error) {
+	f := r.f
 	sl := f.layout.Slices[i]
 	k := (pos - sl.Offset) / encryption.SegmentSize // the segment's number in the slice
 	segOff := sl.Offset + k*encryption.SegmentSize  // its file offset
@@ -171,7 +227,7 @@ func (f *File) segment(ctx context.Context, i int, pos, end int64) ([]byte, erro
 	to := from + encryption.StoredSize(min(encryption.SegmentSize, sl.Offset+sl.Size-segOff))
 	var stored []byte
 	for b := from / telegram.MaxGetFileLimit * telegram.MaxGetFileLimit; b < to; b += telegram.MaxGetFileLimit {
-		data, err := f.storedBlock(ctx, i, b)
+		data, err := r.stored(blockKey{i, b})
 		if err != nil {
 			return nil, err
 		}
@@ -184,39 +240,175 @@ func (f *File) segment(ctx context.Context, i int, pos, end int64) ([]byte, erro
 	return plain[pos-segOff : min(int64(len(plain)), end-segOff)], nil
 }
 
-// storedBlock returns the block at off of slice i's document: the aligned
-// MaxGetFileLimit bytes there, the only request shape Telegram always
-// accepts, or fewer at the end of the document. It fails with ErrSliceLost
-// when the document is shorter than the slice must store.
-func (f *File) storedBlock(ctx context.Context, i int, off int64) ([]byte, error) {
-	if l := &f.last; l.data != nil && l.slice == i && l.off == off {
-		return l.data, nil
-	}
-	sl := f.layout.Slices[i]
-	size := sl.Size
-	if f.key != nil {
-		size = encryption.StoredSize(sl.Size)
-	}
-	want := min(telegram.MaxGetFileLimit, size-off)
-	data, err := f.getFile(ctx, sl, off)
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) < want {
-		return nil, fmt.Errorf("slice %d: Telegram returned %d bytes at offset %d, want %d: %w", i, len(data), off, want, ErrSliceLost)
-	}
-	f.last.slice, f.last.off, f.last.data = i, off, data[:want]
-	return data[:want], nil
+// sliceAt returns the index of the slice holding file offset pos.
+func (f *File) sliceAt(pos int64) int {
+	s := f.layout.Slices
+	return sort.Search(len(s), func(i int) bool { return s[i].Offset+s[i].Size > pos })
 }
 
-// getFile reads the block at off of slice sl from its first readable
-// location.
-func (f *File) getFile(ctx context.Context, sl tree.Slice, off int64) ([]byte, error) {
+// storedSize is the size of slice i's document.
+func (f *File) storedSize(i int) int64 {
+	if f.key != nil {
+		return encryption.StoredSize(f.layout.Slices[i].Size)
+	}
+	return f.layout.Slices[i].Size
+}
+
+// storedAt returns the slice holding file offset pos, and the offsets in its
+// document of the first and last stored byte that reading pos needs: pos
+// itself, or the encryption segment holding it.
+func (f *File) storedAt(pos int64) (i int, first, last int64) {
+	i = f.sliceAt(pos)
+	sl := f.layout.Slices[i]
+	if f.key == nil {
+		return i, pos - sl.Offset, pos - sl.Offset
+	}
+	k := (pos - sl.Offset) / encryption.SegmentSize
+	segOff := sl.Offset + k*encryption.SegmentSize
+	first = k * encryption.StoredSegmentSize
+	return i, first, first + encryption.StoredSize(min(encryption.SegmentSize, sl.Offset+sl.Size-segOff)) - 1
+}
+
+// blockAt is the first block reading from pos needs.
+func (f *File) blockAt(pos int64) blockKey {
+	i, first, _ := f.storedAt(pos)
+	return blockKey{i, first / telegram.MaxGetFileLimit * telegram.MaxGetFileLimit}
+}
+
+// lastBlock is the last block reading up to end needs.
+func (f *File) lastBlock(end int64) blockKey {
+	i, _, last := f.storedAt(end - 1)
+	return blockKey{i, last / telegram.MaxGetFileLimit * telegram.MaxGetFileLimit}
+}
+
+// after is the block that follows k.
+func (f *File) after(k blockKey) blockKey {
+	if k.off+telegram.MaxGetFileLimit < f.storedSize(k.slice) {
+		return blockKey{k.slice, k.off + telegram.MaxGetFileLimit}
+	}
+	return blockKey{k.slice + 1, 0}
+}
+
+// stored returns block k. Blocks are taken in order: the blocks before k
+// are dropped from the window, and the window is filled up to
+// Options.ReadAhead blocks from k on.
+func (r *Reader) stored(k blockKey) ([]byte, error) {
+	for len(r.window) > 0 && r.window[0].key.before(k) {
+		r.window[0].stop()
+		r.window = r.window[1:]
+	}
+	if len(r.window) == 0 || r.window[0].key != k {
+		for _, fe := range r.window {
+			fe.stop()
+		}
+		r.window, r.next, r.more = nil, k, true
+	}
+	for r.more && len(r.window) < r.f.s.o.ReadAhead {
+		r.window = append(r.window, r.start(r.next))
+		if r.next == r.last {
+			r.more = false
+		} else {
+			r.next = r.f.after(r.next)
+		}
+	}
+	fe := r.window[0]
+	select {
+	case <-fe.done:
+		return fe.data, fe.err
+	case <-r.ctx.Done():
+		return nil, r.ctx.Err()
+	}
+}
+
+// start starts fetching block k.
+func (r *Reader) start(k blockKey) *fetch {
+	ctx, stop := context.WithCancel(r.ctx)
+	fe := &fetch{key: k, stop: stop, done: make(chan struct{})}
+	n := r.fetched
+	r.fetched++
+	go func() {
+		defer stop()
+		fe.data, fe.err = r.fetch(ctx, n, k)
+		close(fe.done)
+	}()
+	return fe
+}
+
+// fetch fetches block k, the nth block of the stream. A request that has
+// not been answered after Options.ResendAfter is sent again, up to
+// maxAttempts at once; the first answer wins and the others are cancelled.
+func (r *Reader) fetch(ctx context.Context, n int, k blockKey) ([]byte, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type result struct {
+		w    *worker.Worker
+		data []byte
+		err  error
+	}
+	results := make(chan result)
+	var inFlight []*worker.Worker
+	send := func() error {
+		w, err := r.worker(k)
+		if err != nil {
+			return err
+		}
+		inFlight = append(inFlight, w)
+		go func() {
+			data, err := r.attempt(ctx, w, k)
+			select {
+			case results <- result{w, data, err}:
+			case <-ctx.Done():
+			}
+		}()
+		return nil
+	}
+	if err := send(); err != nil {
+		return nil, err
+	}
+	resend := time.NewTicker(r.f.s.o.ResendAfter)
+	defer resend.Stop()
+	for {
+		select {
+		case res := <-results:
+			inFlight = slices.Delete(inFlight, slices.Index(inFlight, res.w), slices.Index(inFlight, res.w)+1)
+			if res.err == nil {
+				return res.data, nil
+			}
+			if _, flood := telegram.AsFloodWait(res.err); flood {
+				// The Worker gets no reads now: send it again at once
+				// with another one, or fail if every one waits too long.
+				if err := send(); err != nil && len(inFlight) == 0 {
+					return nil, err
+				}
+				continue
+			}
+			if len(inFlight) == 0 {
+				return nil, res.err
+			}
+		case <-resend.C:
+			if len(inFlight) < maxAttempts {
+				send() // on failure, wait for the requests in flight
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// attempt fetches block k with w, from the first location of its slice that
+// still exists. It fails with ErrSliceLost when the document is shorter than
+// the slice must store.
+func (r *Reader) attempt(ctx context.Context, w *worker.Worker, k blockKey) ([]byte, error) {
+	sl := r.f.layout.Slices[k.slice]
+	want := min(telegram.MaxGetFileLimit, r.f.storedSize(k.slice)-k.off)
 	var errs []error
 	for _, loc := range sl.Locations {
-		data, err := f.getFileAt(ctx, loc, off)
+		data, err := r.getFileAt(ctx, w, loc, k.off)
 		if err == nil {
-			return data, nil
+			if int64(len(data)) < want {
+				return nil, fmt.Errorf("slice %d: Telegram returned %d bytes at offset %d, want %d: %w", k.slice, len(data), k.off, want, ErrSliceLost)
+			}
+			return data[:want], nil
 		}
 		errs = append(errs, err)
 		if !errors.Is(err, ErrSliceLost) {
@@ -226,55 +418,56 @@ func (f *File) getFile(ctx context.Context, sl tree.Slice, off int64) ([]byte, e
 	return nil, errors.Join(errs...)
 }
 
-func (f *File) getFileAt(ctx context.Context, loc tree.Location, off int64) ([]byte, error) {
-	w, tc, err := f.reader(loc.ChannelID)
-	if err != nil {
-		return nil, err
+func (r *Reader) getFileAt(ctx context.Context, w *worker.Worker, loc tree.Location, off int64) ([]byte, error) {
+	c, ok := r.f.channels[loc.ChannelID]
+	if !ok {
+		return nil, fmt.Errorf("storage channel %d is unknown", loc.ChannelID)
+	}
+	tc, ok := c.For(w.ID)
+	if !ok {
+		return nil, fmt.Errorf("Worker %s is not a member of storage channel %q", w.Name, c.Title)
 	}
 	for refreshes := 0; ; refreshes++ {
-		doc, err := f.document(ctx, w, tc, loc)
+		doc, err := r.document(ctx, w, tc, loc)
 		if err != nil {
 			return nil, err
 		}
 		data, err := w.Client().GetFile(ctx, doc, off, telegram.MaxGetFileLimit)
 		if errors.Is(err, telegram.ErrFileReferenceExpired) && refreshes < maxRefreshes {
-			delete(f.docs, loc)
+			r.forget(w, loc, doc)
 			continue
 		}
 		if err != nil {
-			f.s.floodWaited(w, err)
-			return nil, fmt.Errorf("Worker %s: read message %d of channel %q: %w", w.Name, loc.MessageID, f.channels[loc.ChannelID].Title, err)
+			r.f.s.floodWaited(w, err)
+			return nil, fmt.Errorf("Worker %s: read message %d of channel %q: %w", w.Name, loc.MessageID, c.Title, err)
 		}
 		return data, nil
 	}
 }
 
-// reader returns the Worker that reads channel id, and the channel as it
-// sees it. The scheduler picks it on first use, and again once it is
-// flood-waited: a flood-waited Worker gets no reads (the documents it
-// fetched are then forgotten, as they are its own).
-//
-// TODO(07): switch Workers when a read hits a flood wait, multi-Worker
-// reads.
-func (f *File) reader(id int64) (*worker.Worker, telegram.Channel, error) {
-	c, ok := f.channels[id]
+// worker returns the Worker to fetch block k with: the one reading the
+// block's channel, chosen by the scheduler on first use and again once it
+// is flood-waited (a flood-waited Worker gets no reads).
+func (r *Reader) worker(k blockKey) (*worker.Worker, error) {
+	id := r.f.layout.Slices[k.slice].Locations[0].ChannelID
+	c, ok := r.f.channels[id]
 	if !ok {
-		return nil, telegram.Channel{}, fmt.Errorf("storage channel %d is unknown", id)
+		return nil, fmt.Errorf("storage channel %d is unknown", id)
 	}
-	if w := f.readers[id]; w != nil && time.Now().Before(f.s.o.Schedule.FloodedUntil(w)) {
-		delete(f.readers, id)
-		maps.DeleteFunc(f.docs, func(loc tree.Location, _ telegram.Document) bool { return loc.ChannelID == id })
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if w := r.workers[id]; w != nil && time.Now().Before(r.f.s.o.Schedule.FloodedUntil(w)) {
+		delete(r.workers, id)
 	}
-	w := f.readers[id]
+	w := r.workers[id]
 	if w == nil {
 		var err error
-		if w, _, err = f.s.o.Schedule.Read(c); err != nil {
-			return nil, telegram.Channel{}, err
+		if w, _, err = r.f.s.o.Schedule.Read(c); err != nil {
+			return nil, err
 		}
-		f.readers[id] = w
+		r.workers[id] = w
 	}
-	tc, _ := c.For(w.ID)
-	return w, tc, nil
+	return w, nil
 }
 
 // floodWaited tells the scheduler when err is a flood wait of w's.
@@ -294,21 +487,80 @@ func (s *Store) markLost(ctx context.Context, loc tree.Location, channelTitle st
 	}
 }
 
-// document returns the document of the message at loc as w sees it,
-// fetching the message unless it is cached.
-func (f *File) document(ctx context.Context, w *worker.Worker, tc telegram.Channel, loc tree.Location) (telegram.Document, error) {
-	if d, ok := f.docs[loc]; ok {
-		return d, nil
+// docKey names a message as one Worker sees it.
+type docKey struct {
+	worker int64
+	loc    tree.Location
+}
+
+// docEntry is a message's document as one Worker sees it, once ready is
+// closed.
+type docEntry struct {
+	ready chan struct{}
+	doc   telegram.Document
+	err   error
+}
+
+// document returns the document of the message at loc as w sees it. It
+// fetches the message unless it is cached; requests for the same message
+// wait for one fetch.
+func (r *Reader) document(ctx context.Context, w *worker.Worker, tc telegram.Channel, loc tree.Location) (telegram.Document, error) {
+	k := docKey{w.ID, loc}
+	r.mu.Lock()
+	e := r.docs[k]
+	if e == nil {
+		e = &docEntry{ready: make(chan struct{})}
+		r.docs[k] = e
+		r.mu.Unlock()
+		// The stream's context, not the request's: requests that wait for
+		// this fetch outlive a request that is cancelled.
+		e.doc, e.err = r.fetchDocument(r.ctx, w, tc, loc)
+		if e.err != nil {
+			r.mu.Lock()
+			delete(r.docs, k)
+			r.mu.Unlock()
+		}
+		close(e.ready)
+	} else {
+		r.mu.Unlock()
 	}
+	select {
+	case <-e.ready:
+		return e.doc, e.err
+	case <-ctx.Done():
+		return telegram.Document{}, ctx.Err()
+	}
+}
+
+// forget drops the cached document doc of the message at loc as w sees it,
+// whose file reference expired, unless it was fetched again meanwhile.
+func (r *Reader) forget(w *worker.Worker, loc tree.Location, doc telegram.Document) {
+	k := docKey{w.ID, loc}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if e := r.docs[k]; e != nil {
+		select {
+		case <-e.ready:
+			if bytes.Equal(e.doc.FileReference, doc.FileReference) {
+				delete(r.docs, k)
+			}
+		default:
+		}
+	}
+}
+
+// fetchDocument fetches the message at loc with w and returns its document.
+// A message that is gone makes its file damaged: ErrSliceLost.
+func (r *Reader) fetchDocument(ctx context.Context, w *worker.Worker, tc telegram.Channel, loc tree.Location) (telegram.Document, error) {
+	title := r.f.channels[loc.ChannelID].Title
 	msgs, err := w.Client().GetMessages(ctx, tc, []int{loc.MessageID})
 	if err != nil {
-		f.s.floodWaited(w, err)
-		return telegram.Document{}, fmt.Errorf("Worker %s: fetch message %d of channel %q: %w", w.Name, loc.MessageID, f.channels[loc.ChannelID].Title, err)
+		r.f.s.floodWaited(w, err)
+		return telegram.Document{}, fmt.Errorf("Worker %s: fetch message %d of channel %q: %w", w.Name, loc.MessageID, title, err)
 	}
 	if len(msgs) != 1 || msgs[0].Document == nil {
-		f.s.markLost(ctx, loc, f.channels[loc.ChannelID].Title)
-		return telegram.Document{}, fmt.Errorf("message %d of channel %q: %w", loc.MessageID, f.channels[loc.ChannelID].Title, ErrSliceLost)
+		r.f.s.markLost(ctx, loc, title)
+		return telegram.Document{}, fmt.Errorf("message %d of channel %q: %w", loc.MessageID, title, ErrSliceLost)
 	}
-	f.docs[loc] = *msgs[0].Document
 	return *msgs[0].Document, nil
 }

@@ -398,11 +398,17 @@ func TestReadSurvivesFileReferencesExpiringMidway(t *testing.T) {
 	data := randomBytes(3, 3*testSliceSize)
 	local := writeLocal(t, map[string][]byte{"film.mkv": data})
 	rc.MustRun(t, "copy", local, "alice:media")
-	// From now on, every third block request finds every file reference
-	// handed out so far expired, as Telegram's do after some hours.
+	// The third, sixth and ninth block requests find every file reference
+	// handed out so far expired, as Telegram's do after some hours. (A
+	// read fetches blocks in parallel, so every request in flight then
+	// needs a new reference; a read gives up after the third expiry in a
+	// row of one request.)
 	var getFiles atomic.Int64
 	s.Telegram.Intercept(func(_ context.Context, c fake.Call) error {
-		if c.Method == fake.MethodGetFile && getFiles.Add(1)%3 == 0 {
+		if c.Method != fake.MethodGetFile {
+			return nil
+		}
+		if n := getFiles.Add(1); n%3 == 0 && n <= 9 {
 			s.Telegram.ExpireFileReferences()
 		}
 		return nil

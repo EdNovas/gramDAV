@@ -75,6 +75,12 @@ type Options struct {
 	SpoolDir           string
 	RepeatedMoveWindow time.Duration
 	IdleTimeout        time.Duration
+	// ReadAhead is how many blocks a read stream fetches at once ahead of
+	// its client; default DefaultReadAhead (config read.read_ahead).
+	ReadAhead int
+	// ResendAfter is how long a block request may take before it is sent
+	// again; default DefaultResendAfter (config read.resend_after).
+	ResendAfter time.Duration
 	// Now is the clock; default time.Now.
 	Now func() time.Time
 	Log *slog.Logger
@@ -126,6 +132,12 @@ func New(ctx context.Context, o Options) (*Store, error) {
 	}
 	if o.Now == nil {
 		o.Now = time.Now
+	}
+	if o.ReadAhead <= 0 {
+		o.ReadAhead = DefaultReadAhead
+	}
+	if o.ResendAfter <= 0 {
+		o.ResendAfter = DefaultResendAfter
 	}
 	if err := prepareSpool(o.SpoolDir); err != nil {
 		return nil, err

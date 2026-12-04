@@ -111,6 +111,7 @@ func (h *Handler) get(q *request) {
 			return
 		}
 		r := f.Reader(q.r.Context(), off, length)
+		defer r.Close()
 		first = make([]byte, 32<<10)
 		k, err := io.ReadAtLeast(r, first, 1)
 		if err != nil {

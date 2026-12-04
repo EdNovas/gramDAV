@@ -46,6 +46,14 @@ type Config struct {
 	Backup     Backup                    `toml:"backup"`
 	Integrity  Integrity                 `toml:"integrity"`
 	Upload     Upload                    `toml:"upload"`
+	Read       Read                      `toml:"read"`
+}
+
+// Read is the [read] section: how files are read back from Telegram.
+type Read struct {
+	// ResendAfter is how long a block request may take before it is sent
+	// again on another connection; the first answer wins.
+	ResendAfter Duration `toml:"resend_after"`
 }
 
 // Upload is the [upload] section: chunked uploads (ADR-0004).
@@ -227,6 +235,8 @@ func Default() Config {
 			RepeatedMoveWindow: Duration(time.Hour),
 			IdleTimeout:        Duration(24 * time.Hour),
 		},
+		// Spec: a block request is sent again after 3 seconds.
+		Read: Read{ResendAfter: Duration(3 * time.Second)},
 	}
 }
 
