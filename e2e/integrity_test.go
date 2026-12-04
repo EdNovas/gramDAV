@@ -2,13 +2,18 @@ package e2e
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"gramdav/internal/gramdavtest"
+	"gramdav/internal/telegram"
+	"gramdav/internal/telegram/fake"
 )
 
 // sliceMessage is a message in a fake storage channel.
@@ -149,4 +154,47 @@ func TestReadFindingASliceMessageGoneMarksTheFileDamaged(t *testing.T) {
 	expectStatus(t, s.Do(t, "GET", davPath("alice", "film.mkv"), &alice, nil, ""), http.StatusGone, "GET of a file whose slice is gone")
 
 	expectDamaged(t, s, map[string]map[string]string{"/film.mkv": {"SLICES": "2", "LOST": "1"}})
+}
+
+func TestCheckWaitsOutAFloodWaitAndFilesStayReadableMeanwhile(t *testing.T) {
+	s, alice, _ := startWithStorage(t)
+	gone := putFile(t, s, alice, "gone.bin", randomBytes(1, 1000))
+	kept := randomBytes(2, 1000)
+	putFile(t, s, alice, "kept.bin", kept)
+	s.Telegram.DeleteMessage(gone[0].channel, gone[0].id)
+	const wait = time.Second
+	flooded := make(chan struct{})
+	var once atomic.Bool
+	s.Telegram.Intercept(func(_ context.Context, c fake.Call) error {
+		if c.Method == fake.MethodGetMessages && once.CompareAndSwap(false, true) {
+			close(flooded)
+			return &telegram.FloodWaitError{Duration: wait}
+		}
+		return nil
+	})
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.CLI(t, "check")
+		done <- err
+	}()
+	<-flooded
+
+	got := s.Do(t, "GET", davPath("alice", "kept.bin"), &alice, nil, "")
+
+	if got.Status != http.StatusOK || got.Body != string(kept) {
+		t.Errorf("GET while the check waits: status %d, %d bytes; want 200 and the file", got.Status, len(got.Body))
+	}
+	select {
+	case <-done:
+		t.Fatal("the check finished before the flood wait was over")
+	default:
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("gramdav check: %v", err)
+	}
+	if d := time.Since(start); d < wait {
+		t.Errorf("the check finished after %v, before the %v flood wait was over", d, wait)
+	}
+	expectDamaged(t, s, map[string]map[string]string{"/gone.bin": {"LOST": "1"}})
 }

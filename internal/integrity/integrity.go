@@ -162,7 +162,10 @@ func (c *Checker) checkChannel(ctx context.Context, conn *pgx.Conn, ch channel.C
 
 // getMessages asks for the messages ids of ch and returns the IDs of those
 // that hold a document. It asks a connected member Worker; when that fails,
-// the next one.
+// the next one. A flood wait is waited out in full, and then the same Worker
+// is asked again: the check is in no hurry, and spreading its requests over
+// more Workers would only get those flood waits too, which reads would then
+// run into.
 func (c *Checker) getMessages(ctx context.Context, ch channel.Channel, ids []int32) (map[int]bool, error) {
 	want := make([]int, len(ids))
 	for i, id := range ids {
@@ -180,6 +183,13 @@ func (c *Checker) getMessages(ctx context.Context, ch channel.Channel, ids []int
 		}
 		tc, _ := ch.For(w.ID)
 		msgs, err := w.Client().GetMessages(ctx, tc, want)
+		if f, ok := telegram.AsFloodWait(err); ok {
+			c.o.Log.Info("integrity check waits for Telegram", "worker", w.Name, "channel", ch.Title, "wait", f.Duration, "err", err)
+			if err := sleep(ctx, f.Duration); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -195,6 +205,18 @@ func (c *Checker) getMessages(ctx context.Context, ch channel.Channel, ids []int
 			}
 		}
 		return found, nil
+	}
+}
+
+// sleep waits for d or until ctx ends.
+func sleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
 	}
 }
 
