@@ -143,6 +143,26 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		pool.Close()
 		return nil, err
 	}
+	files := tree.NewStore(pool)
+	contents, err := content.New(ctx, content.Options{
+		Tree:               files,
+		Pool:               pool,
+		Workers:            workers.Workers,
+		MaxMessages:        cfg.Channels.MaxMessages,
+		Wait:               opts.ClientWait,
+		Key:                key,
+		Encrypt:            cfg.Encryption.Enabled,
+		SpoolDir:           cfg.Upload.SpoolDir,
+		RepeatedMoveWindow: time.Duration(cfg.Upload.RepeatedMoveWindow),
+		IdleTimeout:        time.Duration(cfg.Upload.IdleTimeout),
+		Now:                opts.Now,
+		Log:                log,
+	})
+	if err != nil {
+		workers.Close()
+		pool.Close()
+		return nil, err
+	}
 	refresh := opts.WorkerRefresh
 	if refresh <= 0 {
 		refresh = DefaultWorkerRefresh
@@ -153,17 +173,6 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 	backups := backup.NewScheduler(cfg.Database.URL, cfg.Backup, log)
 	bg.Go(func() { backups.Run(runCtx) })
 
-	files := tree.NewStore(pool)
-	contents := content.New(content.Options{
-		Tree:        files,
-		Pool:        pool,
-		Workers:     workers.Workers,
-		MaxMessages: cfg.Channels.MaxMessages,
-		Wait:        opts.ClientWait,
-		Key:         key,
-		Encrypt:     cfg.Encryption.Enabled,
-		Log:         log,
-	})
 	purgeEvery := opts.PurgeInterval
 	if purgeEvery <= 0 {
 		purgeEvery = DefaultPurgeInterval

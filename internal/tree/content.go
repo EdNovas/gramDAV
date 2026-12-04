@@ -153,6 +153,15 @@ func (s *Store) CheckPut(ctx context.Context, p Path) error {
 // created reports whether p is new. The content p had before is retired.
 // The zero Layout makes p an empty file.
 func (s *Store) PutFile(ctx context.Context, p Path, mtime time.Time, l Layout) (created bool, err error) {
+	return s.PutFileThen(ctx, p, mtime, l, nil)
+}
+
+// PutFileThen is PutFile that also runs then, unless it is nil, in the same
+// transaction once the file has its content. If then fails, nothing
+// changes. Writers use it to forget the record of an upload whose slices
+// become the file's (package content), so that the slices belong either to
+// the upload or to the file, never to neither.
+func (s *Store) PutFileThen(ctx context.Context, p Path, mtime time.Time, l Layout, then func(context.Context, pgx.Tx) error) (created bool, err error) {
 	if len(p) == 0 {
 		return false, ErrIsDir
 	}
@@ -175,7 +184,10 @@ func (s *Store) PutFile(ctx context.Context, p Path, mtime time.Time, l Layout) 
 			return err
 		}
 		created, err = setContent(ctx, tx, lin, mtime, contentID, l.Size)
-		return err
+		if err != nil || then == nil {
+			return err
+		}
+		return then(ctx, tx)
 	})
 	return created, err
 }

@@ -133,6 +133,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 	cfg.Database = config.Database{URL: testenv.Database(t)}
 	cfg.HTTP = config.HTTP{Listen: "127.0.0.1:0"}
 	cfg.WebDAV.Quota = DefaultQuota
+	cfg.Upload.SpoolDir = "spool" // next to the config file
 	for _, f := range o.configure {
 		f(&cfg)
 	}
@@ -188,6 +189,7 @@ func (s *Server) Reopen(t testing.TB, databaseURL string) *Server {
 	t.Helper()
 	cfg := s.Config
 	cfg.Database.URL = databaseURL
+	cfg.Upload.SpoolDir = "spool" // its own, next to its config file
 	r := &Server{
 		ConfigPath: filepath.Join(t.TempDir(), "gramdav.toml"),
 		Telegram:   s.Telegram,

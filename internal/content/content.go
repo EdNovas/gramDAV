@@ -1,8 +1,8 @@
 // Package content moves file content between WebDAV requests and storage
 // channels. Writing cuts a file into slices and uploads each as a document
-// message ([Store.Put]); reading fetches byte ranges back ([Store.Open]).
-// Which slices make up a file is recorded in the tree (tree.Layout); this
-// package does the Telegram side.
+// message ([Store.Put], and chunked uploads: [Store.BeginUpload]); reading
+// fetches byte ranges back ([Store.Open]). Which slices make up a file is
+// recorded in the tree (tree.Layout); this package does the Telegram side.
 //
 // Writing: Put places the file in a storage channel (channel.Place), streams
 // the request body to Telegram slice by slice while it arrives, and commits
@@ -10,6 +10,13 @@
 // slice. It never leaves a message behind that the database does not know
 // about (ADR-0003): when an upload fails, the client gives up, or the commit
 // fails, the slices already posted are deleted again.
+//
+// Chunked uploads (ADR-0004, upload.go) receive a large file in chunks over
+// several requests into the spool on local disk, at most two slices per
+// upload, and upload each slice as soon as it is complete. Every upload and
+// every message it posts is recorded in the database, so that what a
+// cancelled, failed or interrupted upload posted is deleted, also after a
+// restart.
 //
 // Reading: a File reads a range of a file in aligned blocks of
 // telegram.MaxGetFileLimit and crops them. Any Worker can read any slice: it
@@ -26,6 +33,7 @@ package content
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"sync"
@@ -34,6 +42,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"gramdav/internal/channel"
+	"gramdav/internal/encryption"
 	"gramdav/internal/masterkey"
 	"gramdav/internal/tree"
 	"gramdav/internal/worker"
@@ -50,15 +59,23 @@ type Options struct {
 	Workers func() []*worker.Worker
 	// MaxMessages is config channels.max_messages.
 	MaxMessages int64
-	// Wait is how long a request waits for Telegram to confirm an upload
-	// before it answers 503; default DefaultWait. rclone gives up on a
-	// request after 5 minutes without response headers.
+	// Wait is how long a request waits for Telegram before it answers:
+	// for a plain PUT to be confirmed (then 503), for room in the spool
+	// (503) and for a chunked upload's last slices (423). Default
+	// DefaultWait. rclone gives up on a request after 5 minutes without
+	// response headers.
 	Wait time.Duration
 	// Key is the master key, which seals file keys.
 	Key masterkey.Key
 	// Encrypt makes new content encrypted (config encryption.enabled).
 	Encrypt bool
-	Log     *slog.Logger
+	// SpoolDir, RepeatedMoveWindow and IdleTimeout are config [upload].
+	SpoolDir           string
+	RepeatedMoveWindow time.Duration
+	IdleTimeout        time.Duration
+	// Now is the clock; default time.Now.
+	Now func() time.Time
+	Log *slog.Logger
 }
 
 // Store reads and writes file content.
@@ -70,6 +87,14 @@ type Store struct {
 	bg   context.Context
 	stop context.CancelFunc
 	wg   sync.WaitGroup
+
+	uploadsMu sync.Mutex
+	// uploads are the chunked uploads in progress, and failed ones until
+	// their client cancels them.
+	uploads map[uploadKey]*upload
+	// live are the IDs of uploads whose goroutine still runs; the sweeper
+	// leaves their records alone.
+	live map[int64]bool
 }
 
 // Errors returned by Store methods, besides tree errors.
@@ -79,23 +104,37 @@ var (
 	// ErrSliceLost means a slice's message no longer exists or holds no
 	// document.
 	ErrSliceLost = errors.New("a slice of the file is lost from its storage channel")
+	// ErrShuttingDown means gramDAV is stopping; the client should try again.
+	ErrShuttingDown = errors.New("gramDAV is shutting down; try again")
 )
 
-// New returns a Store. Close it when done.
-func New(o Options) *Store {
+// New returns a Store. Uploads that an earlier run left unfinished are
+// cancelled: New empties the spool and marks their records aborted, and the
+// Store deletes their messages in the background. Close the Store when done.
+func New(ctx context.Context, o Options) (*Store, error) {
 	if o.Wait <= 0 {
 		o.Wait = DefaultWait
 	}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	if err := prepareSpool(o.SpoolDir); err != nil {
+		return nil, err
+	}
+	if err := abortActiveUploads(ctx, o.Pool); err != nil {
+		return nil, err
+	}
 	bg, stop := context.WithCancel(context.Background())
-	return &Store{o: o, bg: bg, stop: stop}
+	s := &Store{o: o, bg: bg, stop: stop, uploads: map[uploadKey]*upload{}, live: map[int64]bool{}}
+	s.wg.Go(s.sweep)
+	return s, nil
 }
 
-// Close stops uploads that clients no longer wait for and waits until they
-// have returned.
+// Close stops uploads and waits until they have returned. A chunked upload
+// stopped here is cleaned up when the next Store starts.
 //
-// TODO(05): an upload stopped here may already have posted slices that are
-// then never deleted; 05 records uploads in the database and cleans up after
-// a restart.
+// A plain PUT stopped here may already have posted slices that are then
+// never deleted.
 func (s *Store) Close() {
 	s.stop()
 	s.wg.Wait()
@@ -128,4 +167,47 @@ func (s *Store) usable(workers []*worker.Worker) func(channel.Channel) bool {
 		}
 		return false
 	}
+}
+
+// place picks the storage channel for a new file and the format and file
+// key to write it with.
+func (s *Store) place(ctx context.Context) (channel.Channel, newContent, error) {
+	workers := s.o.Workers()
+	if len(workers) == 0 {
+		return channel.Channel{}, newContent{}, ErrNoWorker
+	}
+	ch, err := channel.Place(ctx, s.o.Pool, s.o.MaxMessages, s.usable(workers))
+	if err != nil {
+		return channel.Channel{}, newContent{}, err
+	}
+	c := newContent{format: tree.FormatPlain}
+	if s.o.Encrypt {
+		c.format = tree.FormatEncrypted
+		c.key, c.sealedKey = encryption.NewFileKey(s.o.Key)
+	}
+	return ch, c, nil
+}
+
+// newContent is how new content is written.
+type newContent struct {
+	format    tree.Format
+	key       *encryption.FileKey // nil: unencrypted
+	sealedKey []byte
+}
+
+// layout completes l, the slices of the content, with its format, key and
+// SHA-1. The empty content stays the zero Layout.
+func (c newContent) layout(l tree.Layout, sum []byte) tree.Layout {
+	if l.Size == 0 {
+		return tree.Layout{}
+	}
+	l.Format, l.FileKey, l.SHA1 = c.format, c.sealedKey, sum
+	return l
+}
+
+// capacityError says that a Worker's slices cannot hold one encrypted
+// segment.
+func capacityError(w *worker.Worker) error {
+	return fmt.Errorf("Worker %s: slice size %d is smaller than one encrypted segment (%d bytes)",
+		w.Name, w.Limits().SliceSize, encryption.StoredSegmentSize)
 }

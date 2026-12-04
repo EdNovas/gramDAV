@@ -58,22 +58,9 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 	if err := s.o.Tree.CheckPut(ctx, p); err != nil {
 		return false, err
 	}
-	workers := s.o.Workers()
-	if len(workers) == 0 {
-		return false, ErrNoWorker
-	}
-	ch, err := channel.Place(ctx, s.o.Pool, s.o.MaxMessages, s.usable(workers))
+	ch, nc, err := s.place(ctx)
 	if err != nil {
 		return false, err
-	}
-	var (
-		format    = tree.FormatPlain
-		key       *encryption.FileKey // nil: unencrypted
-		sealedKey []byte
-	)
-	if s.o.Encrypt {
-		format = tree.FormatEncrypted
-		key, sealedKey = encryption.NewFileKey(s.o.Key)
 	}
 
 	// The upload runs on its own goroutine with a context that outlives
@@ -93,7 +80,7 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 		close(abandoned)
 	}
 	s.wg.Go(func() {
-		l, err := s.upload(s.bg, ch, key, pr, o.Size)
+		l, err := s.upload(s.bg, ch, nc.key, pr, o.Size)
 		pr.CloseWithError(err)
 		select {
 		case results <- result{l, err}:
@@ -143,7 +130,7 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 		s.wg.Go(func() { s.deleteMessages(ch, l, "it does not match the request body") })
 		return false, fmt.Errorf("uploaded %d bytes of a %d-byte body", l.Size, n)
 	}
-	l.Format, l.FileKey, l.SHA1 = format, sealedKey, sum
+	l = nc.layout(l, sum)
 	// Commit even if the client has just gone: the content is complete.
 	created, err = s.o.Tree.PutFile(context.WithoutCancel(ctx), p, mtime, l)
 	if err != nil {
@@ -206,8 +193,7 @@ func (s *Store) upload(ctx context.Context, ch channel.Channel, key *encryption.
 		}
 		capacity := sliceCapacity(w.Limits().SliceSize, key)
 		if capacity <= 0 {
-			return l, fmt.Errorf("Worker %s: slice size %d is smaller than one encrypted segment (%d bytes)",
-				w.Name, w.Limits().SliceSize, encryption.StoredSegmentSize)
+			return l, capacityError(w)
 		}
 		known := int64(-1)
 		if size >= 0 {
@@ -284,37 +270,42 @@ func (c *countingReader) Read(p []byte) (int, error) {
 // It runs in the background context; a message it cannot delete is logged
 // as an orphan.
 //
-// TODO(05): record uploads in the database, so that orphans can be found
-// after a crash or a failed delete.
+// TODO: plain PUTs do not record their slices in the database (chunked
+// uploads do, see upload.go), so a crash or a failed delete here leaves
+// orphans.
 func (s *Store) deleteMessages(ch channel.Channel, l tree.Layout, why string) {
 	var ids []int
 	for _, loc := range l.Messages() {
 		ids = append(ids, loc.MessageID)
 	}
-	if len(ids) == 0 {
-		return
-	}
 	ctx, cancel := context.WithTimeout(s.bg, time.Minute)
 	defer cancel()
-	err := func() error {
-		w, err := s.pickWorker(ch)
-		if err != nil {
-			return err
-		}
-		tc, _ := ch.For(w.ID)
-		for len(ids) > 0 {
-			batch := ids[:min(len(ids), telegram.MaxMessagesPerCall)]
-			if err := w.Client().DeleteMessages(ctx, tc, batch); err != nil {
-				return err
-			}
-			ids = ids[len(batch):]
-		}
-		return nil
-	}()
-	if err != nil {
+	if err := s.deleteMessageIDs(ctx, ch, ids); err != nil {
 		s.o.Log.Error("could not delete the slices of content that was not stored; they are orphans in their channel",
 			"why", why, "channel", ch.Title, "telegram_id", ch.TelegramID, "message_ids", ids, "err", err)
 		return
 	}
-	s.o.Log.Info("deleted the slices of content that was not stored", "why", why, "channel", ch.Title, "slices", len(l.Slices))
+	if len(ids) > 0 {
+		s.o.Log.Info("deleted the slices of content that was not stored", "why", why, "channel", ch.Title, "slices", len(l.Slices))
+	}
+}
+
+// deleteMessageIDs deletes the messages ids from ch with a member Worker.
+func (s *Store) deleteMessageIDs(ctx context.Context, ch channel.Channel, ids []int) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	w, err := s.pickWorker(ch)
+	if err != nil {
+		return err
+	}
+	tc, _ := ch.For(w.ID)
+	for len(ids) > 0 {
+		batch := ids[:min(len(ids), telegram.MaxMessagesPerCall)]
+		if err := w.Client().DeleteMessages(ctx, tc, batch); err != nil {
+			return fmt.Errorf("Worker %s: delete messages: %w", w.Name, err)
+		}
+		ids = ids[len(batch):]
+	}
+	return nil
 }

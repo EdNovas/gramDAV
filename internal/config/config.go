@@ -41,6 +41,22 @@ type Config struct {
 	Encryption Encryption                `toml:"encryption"`
 	Backup     Backup                    `toml:"backup"`
 	Integrity  Integrity                 `toml:"integrity"`
+	Upload     Upload                    `toml:"upload"`
+}
+
+// Upload is the [upload] section: chunked uploads (ADR-0004).
+type Upload struct {
+	// SpoolDir is where chunked uploads keep the data they received until
+	// Telegram has confirmed it: at most two slices per upload in progress.
+	// gramDAV creates it, and empties it when it starts.
+	SpoolDir string `toml:"spool_dir"`
+	// RepeatedMoveWindow is how long after an upload was committed a
+	// repeated MOVE of it still succeeds, in case the client did not get
+	// the first answer.
+	RepeatedMoveWindow Duration `toml:"repeated_move_window"`
+	// IdleTimeout cancels an upload in progress that no request has
+	// touched for this long, such as one its client gave up on.
+	IdleTimeout Duration `toml:"idle_timeout"`
 }
 
 // Encryption is the [encryption] section.
@@ -162,6 +178,12 @@ func Default() Config {
 		},
 		// Spec: check every slice message once a month.
 		Integrity: Integrity{Interval: Duration(30 * 24 * time.Hour)},
+		Upload: Upload{
+			SpoolDir: "/var/lib/gramdav/spool",
+			// Spec: a repeated MOVE succeeds for an hour after the commit.
+			RepeatedMoveWindow: Duration(time.Hour),
+			IdleTimeout:        Duration(24 * time.Hour),
+		},
 	}
 }
 
@@ -186,6 +208,9 @@ func Load(path string) (Config, error) {
 	}
 	if !filepath.IsAbs(cfg.MasterKeyFile) {
 		cfg.MasterKeyFile = filepath.Join(filepath.Dir(path), cfg.MasterKeyFile)
+	}
+	if !filepath.IsAbs(cfg.Upload.SpoolDir) {
+		cfg.Upload.SpoolDir = filepath.Join(filepath.Dir(path), cfg.Upload.SpoolDir)
 	}
 	if cfg.Backup.Dir != "" && !filepath.IsAbs(cfg.Backup.Dir) {
 		cfg.Backup.Dir = filepath.Join(filepath.Dir(path), cfg.Backup.Dir)
@@ -245,6 +270,15 @@ func (c Config) validate() error {
 		if o.SliceSize < 0 {
 			errs = append(errs, fmt.Errorf("workers.%s.slice_size must not be negative", name))
 		}
+	}
+	if c.Upload.SpoolDir == "" {
+		errs = append(errs, errors.New("upload.spool_dir must not be empty"))
+	}
+	if c.Upload.RepeatedMoveWindow <= 0 {
+		errs = append(errs, errors.New("upload.repeated_move_window must be positive"))
+	}
+	if c.Upload.IdleTimeout <= 0 {
+		errs = append(errs, errors.New("upload.idle_timeout must be positive"))
 	}
 	if c.Integrity.Interval <= 0 {
 		errs = append(errs, errors.New("integrity.interval must be positive"))

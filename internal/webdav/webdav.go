@@ -10,8 +10,8 @@
 // File content lives in Telegram (gramdav/internal/content): PUT stores it
 // and answers once it is stored, GET and HEAD read it with byte ranges.
 //
-// /dav/uploads/<user>/ (Nextcloud chunked upload) answers 501 until ticket 05
-// implements it.
+// Files larger than rclone's nextcloud_chunk_size arrive as Nextcloud chunked
+// uploads under /dav/uploads/<user>/ (upload.go).
 package webdav
 
 import (
@@ -98,11 +98,11 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) string {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return cred.Name
 	}
+	req := &request{w: w, r: r, cred: cred, path: p}
 	if p.space == "uploads" {
-		http.Error(w, "chunked upload is not implemented yet", http.StatusNotImplemented)
+		h.uploads(req)
 		return cred.Name
 	}
-	req := &request{w: w, r: r, cred: cred, path: p}
 	switch r.Method {
 	case "GET", "HEAD":
 		h.get(req)
