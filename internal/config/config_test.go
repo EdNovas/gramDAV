@@ -30,6 +30,9 @@ func TestExampleConfigLoads(t *testing.T) {
 	if got := cfg.SliceSize("premium-worker"); got != 3000<<20 {
 		t.Errorf("premium-worker slice size = %v, want 3000 MiB", got)
 	}
+	if cfg.Backup.Dir == "" || cfg.Backup.Retention != config.Duration(14*24*time.Hour) {
+		t.Errorf("backup = %+v, want the example's directory and 14-day retention", cfg.Backup)
+	}
 }
 
 func TestSliceSizeDefaultsToOneGiBAndCanBeSetPerWorker(t *testing.T) {
@@ -72,6 +75,35 @@ func TestPlainPutLimitAndChannelMessageCapDefaultAndCanBeSet(t *testing.T) {
 	}
 }
 
+func TestRetentionPeriodDefaultsToSevenDaysAndCanBeSet(t *testing.T) {
+	cfg, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := time.Duration(cfg.Retention.Period); got != 7*24*time.Hour {
+		t.Errorf("retention period without config = %v, want 7 days", got)
+	}
+	cfg, err = load(t, base+"[webdav]\nquota = \"1 TiB\"\n[retention]\nperiod = \"30d\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := time.Duration(cfg.Retention.Period); got != 30*24*time.Hour {
+		t.Errorf("retention period 30d is %v, want 30 days", got)
+	}
+	for _, bad := range []string{`"0s"`, `"-1d"`, `"a week"`} {
+		if _, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n[retention]\nperiod = "+bad+"\n"); err == nil {
+			t.Errorf("retention period = %s was accepted", bad)
+		}
+	}
+	example, err := config.Load("../../gramdav.example.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := time.Duration(example.Retention.Period); got != 7*24*time.Hour {
+		t.Errorf("the example config sets a retention period of %v, want the default 7 days", got)
+	}
+}
+
 func TestEncryptionIsOnUnlessTurnedOff(t *testing.T) {
 	cfg, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n")
 	if err != nil {
@@ -103,6 +135,35 @@ func TestEncryptedSlicesMustHoldAtLeastOneSegment(t *testing.T) {
 		_, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n"+tc.config)
 		if (err == nil) != tc.ok {
 			t.Errorf("config %q: err = %v, want ok = %v", tc.config, err, tc.ok)
+		}
+	}
+}
+
+func TestBackupsDefaultToEverySixHoursKeptFourteenDays(t *testing.T) {
+	cfg, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := cfg.Backup
+	if time.Duration(b.Interval) != 6*time.Hour || time.Duration(b.Retention) != 14*24*time.Hour || b.PgDump != "pg_dump" || b.Dir != "" {
+		t.Errorf("backup defaults %+v; want every 6h, kept 14 days, pg_dump from PATH, no directory", b)
+	}
+
+	cfg, err = load(t, base+"[webdav]\nquota = \"1 TiB\"\n[backup]\ndir = \"backups\"\ninterval = \"90m\"\nretention = \"1d12h\"\npg_dump = \"/usr/lib/postgresql/17/bin/pg_dump\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = cfg.Backup
+	if time.Duration(b.Interval) != 90*time.Minute || time.Duration(b.Retention) != 36*time.Hour || b.PgDump != "/usr/lib/postgresql/17/bin/pg_dump" {
+		t.Errorf("backup %+v; want every 90m, kept 36h, the given pg_dump", b)
+	}
+	if !filepath.IsAbs(b.Dir) || filepath.Base(b.Dir) != "backups" {
+		t.Errorf("backup dir = %q, want an absolute path resolved against the config directory", b.Dir)
+	}
+
+	for _, bad := range []string{`interval = "0s"`, `retention = "-1d"`, `retention = "two weeks"`, `interval = "6"`, `pg_dump = ""`} {
+		if _, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n[backup]\n"+bad+"\n"); err == nil {
+			t.Errorf("[backup] %s was accepted", bad)
 		}
 	}
 }
@@ -160,28 +221,27 @@ func TestIntegrityCheckIntervalDefaultsToThirtyDaysAndTakesDurations(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cfg.Integrity.Interval.Duration(); got != 30*24*time.Hour {
+	if got := time.Duration(cfg.Integrity.Interval); got != 30*24*time.Hour {
 		t.Errorf("integrity interval without config = %v, want 30 days", got)
 	}
 	example, err := config.Load("../../gramdav.example.toml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := example.Integrity.Interval.Duration(); got != 30*24*time.Hour {
+	if got := time.Duration(example.Integrity.Interval); got != 30*24*time.Hour {
 		t.Errorf("example integrity interval = %v, want 30 days", got)
 	}
 	for in, want := range map[string]time.Duration{
 		`"7d"`:    7 * 24 * time.Hour,
-		`"1.5d"`:  36 * time.Hour,
+		`"1d12h"`: 36 * time.Hour,
 		`"12h"`:   12 * time.Hour,
-		`"1h30m"`: 90 * time.Minute,
 	} {
 		cfg, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n[integrity]\ninterval = "+in+"\n")
 		if err != nil {
 			t.Errorf("interval = %s: %v", in, err)
 			continue
 		}
-		if got := cfg.Integrity.Interval.Duration(); got != want {
+		if got := time.Duration(cfg.Integrity.Interval); got != want {
 			t.Errorf("interval = %s parsed as %v, want %v", in, got, want)
 		}
 	}

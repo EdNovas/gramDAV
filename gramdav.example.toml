@@ -4,6 +4,7 @@
 # Relative paths are resolved against the directory holding this file.
 # Sizes are written like "64 MiB", "100 GB" or "10 TiB" (KiB/MiB/GiB/TiB are
 # powers of 1024, KB/MB/GB/TB powers of 1000), or as a plain number of bytes.
+# Durations are written like "90m", "6h" or "14d" (d = 24 hours).
 
 # The master key protects file keys and Worker sessions. `gramdav init`
 # creates it (permissions 0600) and never overwrites it. Keep it outside the
@@ -38,6 +39,12 @@ api_hash = "0123456789abcdef0123456789abcdef"
 # messages. 500000 follows teldrive's default; Telegram publishes no limit.
 max_messages = 500000
 
+[retention]
+# Content of deleted and overwritten files stays in its storage channel this
+# long, restorable with `gramdav restore`, before serve deletes its messages
+# for good. This includes files rclone deletes after a failed overwrite.
+period = "7d"
+
 [encryption]
 # Encrypt the content of new files (AES-256-GCM, a random key per file,
 # sealed with the master key). Each file records whether it is encrypted, so
@@ -45,6 +52,23 @@ max_messages = 500000
 # was on stay readable when it is off. File names in storage channels are
 # random either way.
 enabled = true
+
+[backup]
+# Metadata backups (docs/restore.md tells how to restore one). PostgreSQL is
+# the only record of which messages make up which file: losing the database
+# and its backups loses every file. `serve` runs pg_dump every interval,
+# counted from the newest backup in dir, and `gramdav backup` runs it once.
+#
+# Directory for backups, on another physical disk than the database. It must
+# exist: gramDAV never creates it, so an unmounted disk fails loudly. Without
+# dir, serve makes no backups and says so in its log and on /healthz.
+dir = "/mnt/backup-disk/gramdav"
+interval = "6h"
+# Backups older than this are deleted after each successful backup.
+retention = "14d"
+# The pg_dump program, a path or a name looked up in PATH. Its major version
+# must be at least the database server's (pg_dump refuses newer servers).
+pg_dump = "pg_dump"
 
 [worker]
 # Settings for every Worker, unless [workers.NAME] overrides them.

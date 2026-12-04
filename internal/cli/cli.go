@@ -47,6 +47,14 @@ Commands:
   channel sync                 make every active Worker a member and admin of
                                every storage channel; run it after adding a Worker
   channel list                 list storage channels
+  restore list [PATH]          list deleted and overwritten content still in its
+                               retention period (only from PATH and below)
+  restore [-to PATH] [-overwrite] ID...
+                               put content back at the path it was deleted from,
+                               or at PATH; refuses to replace a file unless
+                               -overwrite is given
+  backup                       back the database up with pg_dump into [backup] dir,
+                               then delete backups older than [backup] retention
   check                        check now that every slice message is still in its
                                storage channel (serve also does this periodically)
   damaged                      list damaged files: files with a lost slice
@@ -107,6 +115,10 @@ func (e Env) Run(ctx context.Context, args []string) error {
 		return c.worker(ctx, rest)
 	case "channel":
 		return c.channel(ctx, rest)
+	case "restore":
+		return c.restore(ctx, rest)
+	case "backup":
+		return c.backup(ctx, rest)
 	case "check":
 		return c.check(ctx, rest)
 	case "damaged":

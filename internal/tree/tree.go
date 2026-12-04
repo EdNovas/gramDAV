@@ -16,6 +16,11 @@
 //
 // A file's content is described by its [Layout]: which slices (storage
 // channel messages) hold which bytes. See content.go.
+//
+// Content a file loses (deleted, overwritten, replaced by a move) is not
+// thrown away but retired: it stays restorable for the retention period
+// ([Store.Retained], [Store.Restore]) and is then purged
+// (gramdav/internal/retention). See retention.go.
 package tree
 
 import (
@@ -282,7 +287,7 @@ func (s *Store) Move(ctx context.Context, src, dst Path, overwrite bool) (replac
 			if !overwrite {
 				return ErrDestinationExists
 			}
-			if err := deleteSubtree(ctx, tx, old); err != nil {
+			if err := deleteSubtree(ctx, tx, ld); err != nil {
 				return err
 			}
 			replaced = true
@@ -324,7 +329,7 @@ func (s *Store) Delete(ctx context.Context, p Path) error {
 		if !l.found() {
 			return ErrNotFound
 		}
-		return deleteSubtree(ctx, tx, l.target())
+		return deleteSubtree(ctx, tx, l)
 	})
 }
 
@@ -339,17 +344,17 @@ func (s *Store) restructure(ctx context.Context, f func(pgx.Tx) error) error {
 	})
 }
 
-// deleteSubtree deletes n and everything under it in one statement, and
-// retires the content of the files it deletes.
-func deleteSubtree(ctx context.Context, q querier, n Node) error {
-	_, err := q.Exec(ctx, `
-		WITH RECURSIVE subtree (id) AS (
-		    SELECT $1::bigint
+// deleteSubtree deletes the node at l's path and everything under it in one
+// statement, and retires the content of the files it deletes.
+func deleteSubtree(ctx context.Context, q querier, l lineage) error {
+	err := retire(ctx, q, `
+		subtree (id, path) AS (
+		    SELECT $1::bigint, $2::text[]
 		  UNION ALL
-		    SELECT c.id FROM nodes c JOIN subtree s ON c.parent_id = s.id
+		    SELECT c.id, s.path || c.name FROM nodes c JOIN subtree s ON c.parent_id = s.id
 		),
-		gone AS (DELETE FROM nodes WHERE id IN (SELECT id FROM subtree) RETURNING content_id)
-		`+retireSQL, n.id)
+		gone AS (DELETE FROM nodes n USING subtree s WHERE n.id = s.id RETURNING n.content_id, s.path, n.mtime)`,
+		l.target().id, []string(l.path))
 	if err != nil {
 		return fmt.Errorf("delete: %w", err)
 	}

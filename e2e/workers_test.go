@@ -179,6 +179,13 @@ func listRows(t *testing.T, s *gramdavtest.Server, kind string) []map[string]str
 	if err != nil {
 		t.Fatalf("%s list: %v", kind, err)
 	}
+	return parseTable(t, out)
+}
+
+// parseTable parses a table printed by a list command into rows keyed by
+// column header. Columns are separated by two or more spaces.
+func parseTable(t *testing.T, out string) []map[string]string {
+	t.Helper()
 	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
 	header := columnSep.Split(strings.TrimSpace(lines[0]), -1)
 	var rows []map[string]string

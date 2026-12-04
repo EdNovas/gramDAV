@@ -14,17 +14,20 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"gramdav/internal/backup"
 	"gramdav/internal/config"
 	"gramdav/internal/content"
 	"gramdav/internal/credential"
 	"gramdav/internal/db"
 	"gramdav/internal/integrity"
 	"gramdav/internal/masterkey"
+	"gramdav/internal/retention"
 	"gramdav/internal/telegram"
 	"gramdav/internal/telegram/gotd"
 	"gramdav/internal/tree"
@@ -49,10 +52,18 @@ type Options struct {
 	// gramDAV answers 503; default content.DefaultWait (4 minutes, below
 	// rclone's 5-minute wait for response headers).
 	ClientWait time.Duration
+	// Now is the clock, default time.Now. Tests move it forward.
+	Now func() time.Time
+	// PurgeInterval is how often serve purges content whose retention
+	// period is over; default DefaultPurgeInterval.
+	PurgeInterval time.Duration
 }
 
 // DefaultWorkerRefresh is the default of Options.WorkerRefresh.
 const DefaultWorkerRefresh = 10 * time.Minute
+
+// DefaultPurgeInterval is the default of Options.PurgeInterval.
+const DefaultPurgeInterval = time.Hour
 
 func (o Options) logger() *slog.Logger {
 	if o.Logger != nil {
@@ -100,9 +111,7 @@ type Server struct {
 	workers *worker.Manager
 	content *content.Store
 	stop    context.CancelFunc
-	done    chan struct{}
-	// checked is closed when the periodic integrity check has stopped.
-	checked chan struct{}
+	bg      *sync.WaitGroup // background loops, stopped by stop
 }
 
 // Open loads the master key, connects to the database, applies pending
@@ -139,11 +148,10 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		refresh = DefaultWorkerRefresh
 	}
 	runCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		workers.Run(runCtx, refresh)
-	}()
+	var bg sync.WaitGroup
+	bg.Go(func() { workers.Run(runCtx, refresh) })
+	backups := backup.NewScheduler(cfg.Database.URL, cfg.Backup, log)
+	bg.Go(func() { backups.Run(runCtx) })
 
 	files := tree.NewStore(pool)
 	contents := content.New(content.Options{
@@ -156,14 +164,18 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		Encrypt:     cfg.Encryption.Enabled,
 		Log:         log,
 	})
-	checks := integrity.New(integrity.Options{
-		Pool: pool, Workers: workers.Workers, Interval: cfg.Integrity.Interval.Duration(), Log: log,
+	purgeEvery := opts.PurgeInterval
+	if purgeEvery <= 0 {
+		purgeEvery = DefaultPurgeInterval
+	}
+	purger := retention.New(retention.Options{
+		Tree: files, Pool: pool, Workers: workers.Workers, Period: time.Duration(cfg.Retention.Period), Now: opts.Now, Log: log,
 	})
-	checked := make(chan struct{})
-	go func() {
-		defer close(checked)
-		checks.Run(runCtx)
-	}()
+	bg.Go(func() { purger.Run(runCtx, purgeEvery) })
+	checks := integrity.New(integrity.Options{
+		Pool: pool, Workers: workers.Workers, Interval: time.Duration(cfg.Integrity.Interval), Log: log,
+	})
+	bg.Go(func() { checks.Run(runCtx) })
 	dav := &webdav.Handler{
 		Tree:        files,
 		Content:     contents,
@@ -202,9 +214,10 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 				fmt.Fprintf(w, "worker %s disabled since %s: %s\n", i.Name, i.DisabledAt.UTC().Format(time.RFC3339), i.DisabledReason)
 			}
 		}
+		fmt.Fprintln(w, backups.Status())
 		fmt.Fprintf(w, "damaged files: %d\n", damaged)
 	})
-	return &Server{pool: pool, log: log, handler: mux, workers: workers, content: contents, stop: stop, done: done, checked: checked}, nil
+	return &Server{pool: pool, log: log, handler: mux, workers: workers, content: contents, stop: stop, bg: &bg}, nil
 }
 
 // Handler returns the HTTP handler for the WebDAV and health endpoints.
@@ -240,8 +253,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 // database pool. Call it after Serve returns.
 func (s *Server) Close() {
 	s.stop()
-	<-s.done
-	<-s.checked
+	s.bg.Wait()
 	s.content.Close()
 	s.workers.Close()
 	s.pool.Close()

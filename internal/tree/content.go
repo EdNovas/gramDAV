@@ -108,12 +108,25 @@ func (l Layout) check() error {
 	return nil
 }
 
-// retireSQL is where content leaves the tree. It ends every statement that
-// takes content away from a file (deleting, overwriting, emptying), which
-// names the content IDs lost in a CTE called gone. Retired content keeps its
-// rows and its messages; ticket 08 cleans them up after the retention
-// period.
-const retireSQL = `UPDATE contents SET deleted_at = now() FROM gone WHERE contents.id = gone.content_id`
+// retire runs one statement that takes content away from files (deleting,
+// overwriting or emptying them) and moves that content into the retention
+// period. It is the only way content leaves the tree: everything that
+// replaces or removes a file goes through it (setContent, deleteSubtree).
+//
+// ctes are the statement's common table expressions (WITH RECURSIVE is
+// prepended, so they may recurse). One of them must be gone(content_id,
+// path, mtime): per file that loses its content, that content (NULL for
+// empty files and directories, which have none), the file's path as text[]
+// and its modification time. `gramdav restore` puts the content back there.
+//
+// Retired content keeps its rows and its messages until the purge cleans it
+// up after the retention period (see retention.go).
+func retire(ctx context.Context, q querier, ctes string, args ...any) error {
+	_, err := q.Exec(ctx, "WITH RECURSIVE "+ctes+`
+		UPDATE contents SET deleted_at = now(), deleted_path = gone.path, deleted_mtime = gone.mtime
+		FROM gone WHERE contents.id = gone.content_id`, args...)
+	return err
+}
 
 // CheckPut returns the error PutFile would return because of what is at p
 // now (ErrIsDir, ErrNoParent), so that a write can be refused before its
@@ -151,8 +164,7 @@ func (s *Store) PutFile(ctx context.Context, p Path, mtime time.Time, l Layout) 
 		if err != nil {
 			return err
 		}
-		parent, ok := lin.parentDir()
-		if !ok {
+		if _, ok := lin.parentDir(); !ok {
 			return ErrNoParent
 		}
 		if lin.found() && lin.target().IsDir {
@@ -162,33 +174,49 @@ func (s *Store) PutFile(ctx context.Context, p Path, mtime time.Time, l Layout) 
 		if err != nil {
 			return err
 		}
-		if lin.found() {
-			_, err := tx.Exec(ctx, `
-				WITH gone AS (SELECT content_id FROM nodes WHERE id = $1),
-				put AS (UPDATE nodes SET size = $2, mtime = $3, content_id = $4 WHERE id = $1)
-				`+retireSQL, lin.target().id, l.Size, mtime, contentID)
-			if err != nil {
-				return fmt.Errorf("replace file content: %w", err)
-			}
-			return nil
-		}
-		// Files are only created under the tree lock, so a conflict is a
-		// directory created meanwhile.
-		var id int64
-		err = tx.QueryRow(ctx, `
-			INSERT INTO nodes (parent_id, name, is_dir, size, mtime, content_id) VALUES ($1, $2, false, $3, $4, $5)
-			ON CONFLICT (parent_id, name) DO NOTHING
-			RETURNING id`, parent.id, p.name(), l.Size, mtime, contentID).Scan(&id)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrIsDir
-		}
-		if err != nil {
-			return fmt.Errorf("create file: %w", err)
-		}
-		created = true
-		return nil
+		created, err = setContent(ctx, tx, lin, mtime, contentID, l.Size)
+		return err
 	})
 	return created, err
+}
+
+// setContent makes contentID (nil for none: an empty file) of size bytes the
+// content of the file at lin's path, whose parent directory exists, and sets
+// its modification time. It creates the file, or retires the content the
+// file had. created reports whether the file is new. Call it under the tree
+// lock.
+func setContent(ctx context.Context, tx pgx.Tx, lin lineage, mtime time.Time, contentID *int64, size int64) (created bool, err error) {
+	if lin.found() {
+		if lin.target().IsDir {
+			return false, ErrIsDir
+		}
+		err := retire(ctx, tx, `
+			gone AS (SELECT content_id, $5::text[] AS path, mtime FROM nodes WHERE id = $1),
+			put AS (UPDATE nodes SET size = $2, mtime = $3, content_id = $4 WHERE id = $1)`,
+			lin.target().id, size, mtime, contentID, []string(lin.path))
+		if err != nil {
+			return false, fmt.Errorf("replace file content: %w", err)
+		}
+		return false, nil
+	}
+	parent, ok := lin.parentDir()
+	if !ok {
+		return false, ErrNoParent
+	}
+	// Files are only created under the tree lock, so a conflict is a
+	// directory created meanwhile.
+	var id int64
+	err = tx.QueryRow(ctx, `
+		INSERT INTO nodes (parent_id, name, is_dir, size, mtime, content_id) VALUES ($1, $2, false, $3, $4, $5)
+		ON CONFLICT (parent_id, name) DO NOTHING
+		RETURNING id`, parent.id, lin.path.name(), size, mtime, contentID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, ErrIsDir
+	}
+	if err != nil {
+		return false, fmt.Errorf("create file: %w", err)
+	}
+	return true, nil
 }
 
 // insertContent stores l and returns its content ID, or nil for the empty
@@ -233,8 +261,8 @@ func insertContent(ctx context.Context, tx pgx.Tx, l Layout) (*int64, error) {
 }
 
 // Layout returns how the content of file n is stored. Content stays readable
-// after it is retired (until ticket 08 cleans it up), so a read that started
-// before an overwrite can finish.
+// after it is retired (until it is purged), so a read that started before an
+// overwrite can finish.
 func (s *Store) Layout(ctx context.Context, n Node) (Layout, error) {
 	if n.IsDir {
 		return Layout{}, ErrIsDir

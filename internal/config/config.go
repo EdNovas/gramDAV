@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 
@@ -30,12 +31,15 @@ type Config struct {
 	WebDAV        WebDAV   `toml:"webdav"`
 	Telegram      Telegram `toml:"telegram"`
 	Channels      Channels `toml:"channels"`
+	// Retention is what happens to deleted and overwritten content.
+	Retention Retention `toml:"retention"`
 	// Worker holds the settings every Worker uses unless Workers overrides
 	// them for it.
 	Worker Worker `toml:"worker"`
 	// Workers overrides settings for single Workers, by Worker name.
 	Workers    map[string]WorkerOverride `toml:"workers"`
 	Encryption Encryption                `toml:"encryption"`
+	Backup     Backup                    `toml:"backup"`
 	Integrity  Integrity                 `toml:"integrity"`
 }
 
@@ -51,6 +55,23 @@ type Integrity struct {
 	// Interval is how often serve checks that every slice message is still
 	// in its storage channel.
 	Interval Duration `toml:"interval"`
+}
+
+// Backup is the [backup] section: metadata backups with pg_dump (ADR-0003).
+type Backup struct {
+	// Dir is where backups go, on another physical disk than the database.
+	// Empty turns scheduled backups off. gramDAV never creates it, so that
+	// an unmounted backup disk is a failure rather than a silent write to
+	// the wrong disk.
+	Dir string `toml:"dir"`
+	// Interval is how often serve backs up.
+	Interval Duration `toml:"interval"`
+	// Retention is how long backups are kept; older ones are deleted after
+	// each successful backup.
+	Retention Duration `toml:"retention"`
+	// PgDump is the pg_dump program, a path or a name looked up in PATH.
+	// Its major version must not be older than the database server's.
+	PgDump string `toml:"pg_dump"`
 }
 
 // Telegram is the [telegram] section: the API credentials from
@@ -80,6 +101,15 @@ type Channels struct {
 	// MaxMessages is how many slice messages a storage channel takes
 	// before it takes no new files.
 	MaxMessages int64 `toml:"max_messages"`
+}
+
+// Retention is the [retention] section: what happens to content after its
+// file is deleted or overwritten.
+type Retention struct {
+	// Period is the retention period: how long such content stays in its
+	// storage channel, restorable with `gramdav restore`, before it is
+	// purged.
+	Period Duration `toml:"period"`
 }
 
 // SliceSize is the configured slice size of the named Worker.
@@ -121,9 +151,17 @@ func Default() Config {
 		WebDAV:   WebDAV{MaxPutSize: 64 << 20},
 		Channels: Channels{MaxMessages: 500_000},
 		Worker:   Worker{SliceSize: 1 << 30},
+		// Spec: deleted and overwritten content is kept for 7 days.
+		Retention: Retention{Period: Duration(7 * 24 * time.Hour)},
 
 		Encryption: Encryption{Enabled: true},
-		Integrity:  Integrity{Interval: Duration(30 * day)},
+		Backup: Backup{
+			Interval:  Duration(6 * time.Hour),
+			Retention: Duration(14 * 24 * time.Hour),
+			PgDump:    "pg_dump",
+		},
+		// Spec: check every slice message once a month.
+		Integrity: Integrity{Interval: Duration(30 * 24 * time.Hour)},
 	}
 }
 
@@ -148,6 +186,9 @@ func Load(path string) (Config, error) {
 	}
 	if !filepath.IsAbs(cfg.MasterKeyFile) {
 		cfg.MasterKeyFile = filepath.Join(filepath.Dir(path), cfg.MasterKeyFile)
+	}
+	if cfg.Backup.Dir != "" && !filepath.IsAbs(cfg.Backup.Dir) {
+		cfg.Backup.Dir = filepath.Join(filepath.Dir(path), cfg.Backup.Dir)
 	}
 	return cfg, nil
 }
@@ -182,11 +223,23 @@ func (c Config) validate() error {
 	if c.Channels.MaxMessages <= 0 {
 		errs = append(errs, errors.New("channels.max_messages must be positive"))
 	}
+	if c.Retention.Period <= 0 {
+		errs = append(errs, errors.New("retention.period must be positive"))
+	}
 	if c.Telegram.APIID < 0 {
 		errs = append(errs, errors.New("telegram.api_id must not be negative"))
 	}
 	if c.Worker.SliceSize <= 0 {
 		errs = append(errs, errors.New("worker.slice_size must be positive"))
+	}
+	if c.Backup.Interval <= 0 {
+		errs = append(errs, errors.New("backup.interval must be positive"))
+	}
+	if c.Backup.Retention <= 0 {
+		errs = append(errs, errors.New("backup.retention must be positive"))
+	}
+	if c.Backup.PgDump == "" {
+		errs = append(errs, errors.New("backup.pg_dump must not be empty"))
 	}
 	for name, o := range c.Workers {
 		if o.SliceSize < 0 {

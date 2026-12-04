@@ -397,7 +397,11 @@ func (h *Handler) destination(q *request) (tree.Path, bool) {
 	return p.path, true
 }
 
-// delete removes a file, or a directory with everything in it.
+// delete removes a file, or a directory with everything in it, in one
+// statement; the content of the files stays restorable for the retention
+// period. rclone also sends DELETE after a failed plain PUT overwrite: it is
+// carried out like any other (spec), and `gramdav restore` brings the old
+// content back.
 func (h *Handler) delete(q *request) {
 	if err := h.Tree.Delete(q.r.Context(), q.path.path); err != nil {
 		h.fail(q, err)

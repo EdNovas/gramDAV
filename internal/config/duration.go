@@ -7,32 +7,32 @@ import (
 	"time"
 )
 
-// Duration is a length of time. In the config file it is written as a
-// string: a number of days such as "30d" or "1.5d", or a Go duration such as
-// "12h" or "1h30m".
+// Duration is a length of time. In the config file it is written as a string
+// such as "6h", "90m" or "14d": Go duration syntax (h, m, s, ms) plus d for
+// days of 24 hours, which may lead ("1d12h").
 type Duration time.Duration
 
-const day = 24 * time.Hour
-
-// ParseDuration parses a duration such as "30d" or "12h".
+// ParseDuration parses a duration such as "14d" or "6h".
 func ParseDuration(s string) (Duration, error) {
-	s = strings.TrimSpace(s)
-	if days, ok := strings.CutSuffix(s, "d"); ok {
-		n, err := strconv.ParseFloat(strings.TrimSpace(days), 64)
+	orig := strings.TrimSpace(s)
+	s = orig
+	var days time.Duration
+	if i := strings.IndexByte(s, 'd'); i >= 0 {
+		n, err := strconv.ParseUint(s[:i], 10, 16)
 		if err != nil {
-			return 0, fmt.Errorf("invalid duration %q: want days such as \"30d\" or a duration such as \"12h\"", s)
+			return 0, fmt.Errorf("invalid duration %q: want a length of time such as 6h, 90m or 14d", orig)
 		}
-		return Duration(n * float64(day)), nil
+		days, s = time.Duration(n)*24*time.Hour, s[i+1:]
+		if s == "" {
+			return Duration(days), nil
+		}
 	}
 	d, err := time.ParseDuration(s)
-	if err != nil {
-		return 0, fmt.Errorf("invalid duration %q: want days such as \"30d\" or a duration such as \"12h\"", s)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("invalid duration %q: want a length of time such as 6h, 90m or 14d", orig)
 	}
-	return Duration(d), nil
+	return Duration(days + d), nil
 }
-
-// Duration returns d as a time.Duration.
-func (d Duration) Duration() time.Duration { return time.Duration(d) }
 
 // UnmarshalText implements encoding.TextUnmarshaler.
 func (d *Duration) UnmarshalText(text []byte) error {
@@ -44,17 +44,17 @@ func (d *Duration) UnmarshalText(text []byte) error {
 	return nil
 }
 
-// MarshalText implements encoding.TextMarshaler, as a Go duration, so that
+// MarshalText implements encoding.TextMarshaler, in Go duration syntax so that
 // the value round-trips exactly.
 func (d Duration) MarshalText() ([]byte, error) {
 	return []byte(time.Duration(d).String()), nil
 }
 
-// String writes whole days as days, such as "30d", and anything else as a
-// Go duration.
+// String writes whole days as "14d" and anything else in Go duration syntax.
 func (d Duration) String() string {
-	if d > 0 && time.Duration(d)%day == 0 {
-		return strconv.FormatInt(int64(time.Duration(d)/day), 10) + "d"
+	const day = 24 * time.Hour
+	if v := time.Duration(d); v != 0 && v%day == 0 {
+		return strconv.FormatInt(int64(v/day), 10) + "d"
 	}
 	return time.Duration(d).String()
 }

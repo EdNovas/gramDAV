@@ -47,6 +47,8 @@ type Server struct {
 	Config config.Config
 	// Telegram is the fake Telegram the server and its command line use.
 	Telegram *fake.Telegram
+	// Clock is the server's clock; tests move it forward.
+	Clock *Clock
 
 	statements statementCounter
 	logger     *slog.Logger
@@ -66,6 +68,7 @@ type options struct {
 	configure     []func(*config.Config)
 	workerRefresh time.Duration
 	clientWait    time.Duration
+	purgeInterval time.Duration
 	workers       []string
 }
 
@@ -97,6 +100,22 @@ func WithWorkers(names ...string) Option {
 	return func(o *options) { o.workers = append(o.workers, names...) }
 }
 
+// WithPurgeInterval makes the server look for content whose retention
+// period is over every d (hourly in production).
+func WithPurgeInterval(d time.Duration) Option {
+	return func(o *options) { o.purgeInterval = d }
+}
+
+// Clock is a clock that runs with the real one and that a test can move
+// forward.
+type Clock struct{ offset atomic.Int64 }
+
+// Now returns the clock's time.
+func (c *Clock) Now() time.Time { return time.Now().Add(time.Duration(c.offset.Load())) }
+
+// Advance moves the clock forward by d.
+func (c *Clock) Advance(d time.Duration) { c.offset.Add(int64(d)) }
+
 // DefaultQuota is the quota a test server reports unless WithConfig changes it.
 const DefaultQuota config.Size = 1 << 40
 
@@ -120,6 +139,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 	s := &Server{
 		ConfigPath: filepath.Join(dir, "gramdav.toml"),
 		Telegram:   fake.New(),
+		Clock:      &Clock{},
 		logger:     slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelDebug})),
 		phones:     map[string]string{},
 	}
@@ -149,6 +169,8 @@ func Start(t testing.TB, opts ...Option) *Server {
 		Telegram:      s.Telegram,
 		WorkerRefresh: o.workerRefresh,
 		ClientWait:    o.clientWait,
+		Now:           s.Clock.Now,
+		PurgeInterval: o.purgeInterval,
 	}
 	t.Cleanup(func() {
 		if s.stop != nil {
@@ -157,6 +179,38 @@ func Start(t testing.TB, opts ...Option) *Server {
 	})
 	s.serve(t, "127.0.0.1:0")
 	return s
+}
+
+// Reopen starts a second server with this server's config, master key and
+// fake Telegram, but on the database at databaseURL, which must already hold
+// gramDAV's metadata (a restored backup, for example). It does not run init.
+func (s *Server) Reopen(t testing.TB, databaseURL string) *Server {
+	t.Helper()
+	cfg := s.Config
+	cfg.Database.URL = databaseURL
+	r := &Server{
+		ConfigPath: filepath.Join(t.TempDir(), "gramdav.toml"),
+		Telegram:   s.Telegram,
+		Clock:      s.Clock,
+		logger:     s.logger,
+		phones:     s.phones,
+		app:        s.app,
+	}
+	if err := config.Write(r.ConfigPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := config.Load(r.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Config = loaded
+	t.Cleanup(func() {
+		if r.stop != nil {
+			r.stop(t)
+		}
+	})
+	r.serve(t, "127.0.0.1:0")
+	return r
 }
 
 // serve opens the server with s.Config and serves it on addr.
