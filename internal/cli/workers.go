@@ -121,11 +121,14 @@ func (c command) worker(ctx context.Context, args []string) error {
 	return usageErrorf("worker: unknown subcommand %q; want login or list", sub)
 }
 
+// workerStatus is a Worker's STATUS in `gramdav worker list`. A command
+// cannot tell whether serve has an active Worker connected; /healthz and
+// the metrics can (worker.Manager.State).
 func workerStatus(w worker.Info) string {
 	if w.Active() {
 		return "active"
 	}
-	return fmt.Sprintf("disabled since %s: %s", w.DisabledAt.Local().Format("2006-01-02 15:04"), w.DisabledReason)
+	return w.DisabledStatus()
 }
 
 func yesNo(b bool) string {

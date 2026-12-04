@@ -266,11 +266,19 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprintln(w, "ok")
 		fmt.Fprintln(w, "database: ok")
-		fmt.Fprintf(w, "workers connected: %d\n", len(workers.Workers()))
+		connected := 0
+		var disabled []worker.Info
 		for _, i := range infos {
-			if !i.Active() {
-				fmt.Fprintf(w, "worker %s disabled since %s: %s\n", i.Name, i.DisabledAt.UTC().Format(time.RFC3339), i.DisabledReason)
+			switch workers.State(i) {
+			case worker.Connected:
+				connected++
+			case worker.Disabled:
+				disabled = append(disabled, i)
 			}
+		}
+		fmt.Fprintf(w, "workers connected: %d\n", connected)
+		for _, i := range disabled {
+			fmt.Fprintf(w, "worker %s %s\n", i.Name, i.DisabledStatus())
 		}
 		fmt.Fprintln(w, backups.Status())
 		fmt.Fprintf(w, "damaged files: %d\n", damaged)

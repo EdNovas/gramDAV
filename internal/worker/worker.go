@@ -52,6 +52,43 @@ type Info struct {
 // Active reports whether the Worker is in use.
 func (i Info) Active() bool { return i.DisabledReason == "" }
 
+// DisabledStatus says since when and why the Worker is disabled, as in
+// "disabled since 2026-12-04T10:00:00Z: session revoked".
+func (i Info) DisabledStatus() string {
+	return fmt.Sprintf("disabled since %s: %s", i.DisabledAt.UTC().Format(time.RFC3339), i.DisabledReason)
+}
+
+// State is what a Worker is in serve.
+type State string
+
+// States.
+const (
+	// Connected: active and connected to Telegram, in use.
+	Connected State = "connected"
+	// Disconnected: active, but not connected to Telegram; serve tries
+	// again at every Worker refresh.
+	Disconnected State = "disconnected"
+	// Disabled: its Telegram authorization was lost.
+	Disabled State = "disabled"
+)
+
+// States lists every State.
+var States = []State{Connected, Disconnected, Disabled}
+
+// State returns the state of the Worker i describes, whom m connects.
+func (m *Manager) State(i Info) State {
+	if !i.Active() {
+		return Disabled
+	}
+	m.mu.Lock()
+	_, connected := m.workers[i.ID]
+	m.mu.Unlock()
+	if connected {
+		return Connected
+	}
+	return Disconnected
+}
+
 // Limits is what Telegram allows a Worker and what gramDAV makes of it.
 type Limits struct {
 	DC      int

@@ -69,10 +69,6 @@ func (src Sources) workers(ctx context.Context) ([]*family, error) {
 	if err != nil {
 		return nil, err
 	}
-	connected := map[int64]bool{}
-	for _, w := range src.Workers.Workers() {
-		connected[w.ID] = true
-	}
 	states := src.Schedule.States()
 	traffic := src.Workers.Traffic()
 
@@ -102,17 +98,14 @@ func (src Sources) workers(ctx context.Context) ([]*family, error) {
 		floods.add(float64(st.PremiumFloodWaits), "worker", i.Name, "kind", "FLOOD_PREMIUM_WAIT")
 		floodLeft.add(max(st.FloodedUntil.Sub(now), 0).Seconds(), "worker", i.Name)
 	}
+	connected := 0
 	for _, i := range infos {
-		now := "disabled"
-		switch {
-		case !i.Active():
-		case connected[i.ID]:
-			now = "connected"
-		default:
-			now = "disconnected"
+		current := src.Workers.State(i)
+		if current == worker.Connected {
+			connected++
 		}
-		for _, s := range []string{"connected", "disconnected", "disabled"} {
-			state.add(boolValue(s == now), "worker", i.Name, "state", s)
+		for _, s := range worker.States {
+			state.add(boolValue(s == current), "worker", i.Name, "state", string(s))
 		}
 		today.add(float64(states[i.ID].UploadedToday), "worker", i.Name)
 		dailyCap.add(float64(src.Config.DailyCap(i.Name)), "worker", i.Name)
@@ -120,7 +113,7 @@ func (src Sources) workers(ctx context.Context) ([]*family, error) {
 		downloaded.add(float64(traffic[i.ID].Downloaded), "worker", i.Name)
 	}
 	return []*family{
-		gauge("gramdav_workers_connected", "Workers connected to Telegram and in use.").add(float64(len(connected))),
+		gauge("gramdav_workers_connected", "Workers connected to Telegram and in use.").add(float64(connected)),
 		state, today, dailyCap, uploaded, downloaded, floods, floodLeft, uploading, reading,
 	}, nil
 }
