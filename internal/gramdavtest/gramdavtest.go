@@ -51,6 +51,9 @@ type Server struct {
 	statements statementCounter
 	logger     *slog.Logger
 	phones     map[string]string
+	// app is what the server opens with; stop stops the running server.
+	app  app.Options
+	stop func(testing.TB)
 }
 
 // Credential is an access credential with its password.
@@ -140,19 +143,32 @@ func Start(t testing.TB, opts ...Option) *Server {
 		}
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	srv, err := app.Open(ctx, loaded, app.Options{
+	s.app = app.Options{
 		Logger:        s.logger,
 		QueryTracer:   &s.statements,
 		Telegram:      s.Telegram,
 		WorkerRefresh: o.workerRefresh,
 		ClientWait:    o.clientWait,
+	}
+	t.Cleanup(func() {
+		if s.stop != nil {
+			s.stop(t)
+		}
 	})
+	s.serve(t, "127.0.0.1:0")
+	return s
+}
+
+// serve opens the server with s.Config and serves it on addr.
+func (s *Server) serve(t testing.TB, addr string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	srv, err := app.Open(ctx, s.Config, s.app)
 	if err != nil {
 		cancel()
 		t.Fatalf("start gramdav: %v", err)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		cancel()
 		srv.Close()
@@ -161,14 +177,35 @@ func Start(t testing.TB, opts ...Option) *Server {
 	s.URL = "http://" + ln.Addr().String()
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ctx, ln) }()
-	t.Cleanup(func() {
+	s.stop = func(t testing.TB) {
+		s.stop = nil
 		cancel()
 		if err := <-done; err != nil {
 			t.Errorf("gramdav serve: %v", err)
 		}
 		srv.Close()
-	})
-	return s
+	}
+}
+
+// Restart stops the server and starts it again on the same address, with
+// the same database, master key and fake Telegram, as an admin restarting
+// `gramdav serve` would. changes are applied to the config file first.
+func (s *Server) Restart(t testing.TB, changes ...func(*config.Config)) {
+	t.Helper()
+	s.stop(t)
+	cfg := s.Config
+	for _, f := range changes {
+		f(&cfg)
+	}
+	if err := config.Write(s.ConfigPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := config.Load(s.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Config = loaded
+	s.serve(t, strings.TrimPrefix(s.URL, "http://"))
 }
 
 // CLI runs a gramdav command against this server's config and fake

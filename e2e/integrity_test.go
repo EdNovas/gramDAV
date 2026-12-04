@@ -101,7 +101,7 @@ func expectDamaged(t *testing.T, s *gramdavtest.Server, want map[string]map[stri
 func TestCheckFindsAGoneSliceMessageAndDamagedListsItsFile(t *testing.T) {
 	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize))
 	expectStatus(t, s.Do(t, "MKCOL", davPath("alice", "media"), &alice, nil, ""), http.StatusCreated, "MKCOL media")
-	film := putFile(t, s, alice, "media/film.mkv", randomBytes(1, 3*testSliceSize-5))
+	film := putFile(t, s, alice, "media/film.mkv", randomBytes(1, 3*testSliceBytes-5))
 	putFile(t, s, alice, "media/other.bin", randomBytes(2, 1000))
 	if len(film) != 3 {
 		t.Fatalf("film.mkv went into %d messages, want 3", len(film))
@@ -118,14 +118,14 @@ func TestCheckFindsAGoneSliceMessageAndDamagedListsItsFile(t *testing.T) {
 		t.Errorf("gramdav check printed %q, want it to tell 4 slice messages checked and 1 damaged file", out)
 	}
 	expectDamaged(t, s, map[string]map[string]string{
-		"/media/film.mkv": {"SIZE": fmt.Sprint(3*testSliceSize - 5), "SLICES": "3", "LOST": "2"},
+		"/media/film.mkv": {"SIZE": fmt.Sprint(3*testSliceBytes - 5), "SLICES": "3", "LOST": "2"},
 	})
 }
 
 func TestReadingADamagedFileFailsAndOtherFilesStillRead(t *testing.T) {
 	s, alice, rc := startWithStorage(t, withSliceSize(testSliceSize))
-	film := putFile(t, s, alice, "film.mkv", randomBytes(1, 3*testSliceSize))
-	other := randomBytes(2, 2*testSliceSize)
+	film := putFile(t, s, alice, "film.mkv", randomBytes(1, 3*testSliceBytes))
+	other := randomBytes(2, 2*testSliceBytes)
 	putFile(t, s, alice, "other.bin", other)
 	s.Telegram.DeleteMessage(film[2].channel, film[2].id)
 	if _, err := s.CLI(t, "check"); err != nil {
@@ -149,7 +149,7 @@ func TestReadingADamagedFileFailsAndOtherFilesStillRead(t *testing.T) {
 
 func TestReadFindingASliceMessageGoneMarksTheFileDamaged(t *testing.T) {
 	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize))
-	film := putFile(t, s, alice, "film.mkv", randomBytes(1, 2*testSliceSize))
+	film := putFile(t, s, alice, "film.mkv", randomBytes(1, 2*testSliceBytes))
 	s.Telegram.DeleteMessage(film[0].channel, film[0].id)
 
 	expectStatus(t, s.Do(t, "GET", davPath("alice", "film.mkv"), &alice, nil, ""), http.StatusGone, "GET of a file whose slice is gone")

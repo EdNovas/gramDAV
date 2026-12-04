@@ -72,6 +72,41 @@ func TestPlainPutLimitAndChannelMessageCapDefaultAndCanBeSet(t *testing.T) {
 	}
 }
 
+func TestEncryptionIsOnUnlessTurnedOff(t *testing.T) {
+	cfg, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Encryption.Enabled {
+		t.Error("encryption is off without config")
+	}
+	cfg, err = load(t, base+"[webdav]\nquota = \"1 TiB\"\n[encryption]\nenabled = false\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Encryption.Enabled {
+		t.Error("encryption.enabled = false left encryption on")
+	}
+}
+
+func TestEncryptedSlicesMustHoldAtLeastOneSegment(t *testing.T) {
+	// One 64 KiB segment is stored as 65552 bytes.
+	for _, tc := range []struct {
+		config string
+		ok     bool
+	}{
+		{"[worker]\nslice_size = 65552\n", true},
+		{"[worker]\nslice_size = 65551\n", false},
+		{"[workers.bob]\nslice_size = 65551\n", false},
+		{"[encryption]\nenabled = false\n[worker]\nslice_size = 65551\n", true},
+	} {
+		_, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n"+tc.config)
+		if (err == nil) != tc.ok {
+			t.Errorf("config %q: err = %v, want ok = %v", tc.config, err, tc.ok)
+		}
+	}
+}
+
 func load(t *testing.T, text string) (config.Config, error) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "gramdav.toml")

@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 
 	"github.com/pelletier/go-toml/v2"
+
+	"gramdav/internal/encryption"
 )
 
 // Config is the whole config file.
@@ -32,8 +34,16 @@ type Config struct {
 	// them for it.
 	Worker Worker `toml:"worker"`
 	// Workers overrides settings for single Workers, by Worker name.
-	Workers   map[string]WorkerOverride `toml:"workers"`
-	Integrity Integrity                 `toml:"integrity"`
+	Workers    map[string]WorkerOverride `toml:"workers"`
+	Encryption Encryption                `toml:"encryption"`
+	Integrity  Integrity                 `toml:"integrity"`
+}
+
+// Encryption is the [encryption] section.
+type Encryption struct {
+	// Enabled makes new content encrypted (ADR-0006). Each file records
+	// whether it is, so turning this off leaves encrypted files readable.
+	Enabled bool `toml:"enabled"`
 }
 
 // Integrity is the [integrity] section: the integrity check.
@@ -112,7 +122,8 @@ func Default() Config {
 		Channels: Channels{MaxMessages: 500_000},
 		Worker:   Worker{SliceSize: 1 << 30},
 
-		Integrity: Integrity{Interval: Duration(30 * day)},
+		Encryption: Encryption{Enabled: true},
+		Integrity:  Integrity{Interval: Duration(30 * day)},
 	}
 }
 
@@ -185,5 +196,26 @@ func (c Config) validate() error {
 	if c.Integrity.Interval <= 0 {
 		errs = append(errs, errors.New("integrity.interval must be positive"))
 	}
+	errs = append(errs, c.checkEncryptedSlices()...)
 	return errors.Join(errs...)
+}
+
+// checkEncryptedSlices reports slice sizes too small for one encrypted
+// segment, when encryption is on.
+func (c Config) checkEncryptedSlices() []error {
+	if !c.Encryption.Enabled {
+		return nil
+	}
+	var errs []error
+	tooSmall := func(key string, s Size) {
+		if s > 0 && s < encryption.StoredSegmentSize {
+			errs = append(errs, fmt.Errorf("%s must be at least %d bytes with encryption on: an encrypted slice holds whole %d-byte segments",
+				key, encryption.StoredSegmentSize, encryption.StoredSegmentSize))
+		}
+	}
+	tooSmall("worker.slice_size", c.Worker.SliceSize)
+	for name, o := range c.Workers {
+		tooSmall("workers."+name+".slice_size", o.SliceSize)
+	}
+	return errs
 }

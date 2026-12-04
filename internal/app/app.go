@@ -152,6 +152,8 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		Workers:     workers.Workers,
 		MaxMessages: cfg.Channels.MaxMessages,
 		Wait:        opts.ClientWait,
+		Key:         key,
+		Encrypt:     cfg.Encryption.Enabled,
 		Log:         log,
 	})
 	checks := integrity.New(integrity.Options{

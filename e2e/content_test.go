@@ -68,8 +68,14 @@ func TestRcloneWritesAFileAndReadsItBack(t *testing.T) {
 }
 
 // testSliceSize is a slice size that makes files of a few MiB span several
-// slices, with slice boundaries off every 4 KiB and 1 MiB boundary.
+// slices; unencrypted, slice boundaries are off every 4 KiB and 1 MiB
+// boundary.
 const testSliceSize = 2_700_001
+
+// testSliceBytes is how many bytes of a file an encrypted slice of
+// testSliceSize holds: the 41 whole 64 KiB segments that fit, each stored
+// 16 bytes longer (41 × 65552 = 2,687,632 stored bytes).
+const testSliceBytes = 41 << 16
 
 func withSliceSize(n int64) gramdavtest.Option {
 	return gramdavtest.WithConfig(func(c *config.Config) { c.Worker.SliceSize = config.Size(n) })
@@ -102,10 +108,10 @@ func TestRcloneWritesFilesOfManySizesInSlicesAndChecksThemWithSHA1(t *testing.T)
 	s, _, rc := startWithStorage(t, withSliceSize(testSliceSize))
 	files := map[string][]byte{}
 	wantSlices := 0
-	for i, size := range []int{0, 1, 4095, 4096, 1<<20 - 1, 1 << 20, 1<<20 + 1,
-		testSliceSize, testSliceSize + 1, 2*testSliceSize + 12345, 10<<20 + 7, 64 << 20} {
+	for i, size := range []int{0, 1, 4095, 4096, 1<<16 - 1, 1 << 16, 1<<16 + 1, 1<<20 - 1, 1 << 20, 1<<20 + 1,
+		testSliceBytes - 1, testSliceBytes, testSliceBytes + 1, 2*testSliceBytes + 12345, 10<<20 + 7, 64 << 20} {
 		files[fmt.Sprintf("f%02d-%d.bin", i, size)] = randomBytes(uint64(i), size)
-		wantSlices += (size + testSliceSize - 1) / testSliceSize
+		wantSlices += (size + testSliceBytes - 1) / testSliceBytes
 	}
 	local := writeLocal(t, files)
 
@@ -409,36 +415,59 @@ func TestReadSurvivesFileReferencesExpiringMidway(t *testing.T) {
 	}
 }
 
-func TestRcloneCatReadsRangesAcrossBlockAndSliceBoundaries(t *testing.T) {
-	_, _, rc := startWithStorage(t, withSliceSize(testSliceSize))
-	const size = 3*testSliceSize + 999
-	data := randomBytes(7, size)
-	rc.MustRun(t, "copy", writeLocal(t, map[string][]byte{"big.bin": data}), "alice:r")
-	const secondSlice = testSliceSize
-
-	for _, r := range []struct {
-		name          string
-		offset, count int
+func TestRcloneCatReadsRangesAcrossBlockSegmentAndSliceBoundaries(t *testing.T) {
+	for _, format := range []struct {
+		name    string
+		encrypt bool
+		// sliceBytes is how many bytes of the file a slice holds.
+		sliceBytes int
 	}{
-		{"first byte", 0, 1},
-		{"first block", 0, 1 << 20},
-		{"across a 4 KiB boundary", 4095, 2},
-		{"across the first 1 MiB boundary", 1<<20 - 10, 20},
-		{"across a 1 MiB boundary inside the second slice", secondSlice + 1<<20 - 3, 6},
-		{"across a slice boundary", testSliceSize - 7, 14},
-		{"several blocks over two slices", testSliceSize - 1<<20 - 5, 3 << 20},
-		{"all slices", 5, size - 10},
-		{"the end", size - 100, 100},
-		{"past the end", size - 10, 1000},
-		{"from an offset to the end", 2*testSliceSize - 1, -1},
+		{"encrypted", true, testSliceBytes},
+		{"unencrypted", false, testSliceSize},
 	} {
-		end := size
-		if r.count >= 0 {
-			end = min(r.offset+r.count, size)
-		}
-		out := rc.MustRun(t, "cat", "--offset", fmt.Sprint(r.offset), "--count", fmt.Sprint(r.count), "alice:r/big.bin")
-		if !bytes.Equal([]byte(out), data[r.offset:end]) {
-			t.Errorf("%s (offset %d, count %d): got %d bytes that differ from the %d written there", r.name, r.offset, r.count, len(out), end-r.offset)
-		}
+		t.Run(format.name, func(t *testing.T) {
+			_, _, rc := startWithStorage(t, withSliceSize(testSliceSize),
+				gramdavtest.WithConfig(func(c *config.Config) { c.Encryption.Enabled = format.encrypt }))
+			slice := format.sliceBytes
+			// Three full slices and one of two 64 KiB segments and a
+			// short one.
+			size := 3*slice + 2<<16 + 999
+			data := randomBytes(7, size)
+			rc.MustRun(t, "copy", writeLocal(t, map[string][]byte{"big.bin": data}), "alice:r")
+
+			for _, r := range []struct {
+				name          string
+				offset, count int
+			}{
+				{"first byte", 0, 1},
+				{"inside a segment", 1000, 3000},
+				{"across a segment boundary", 1<<16 - 5, 10},
+				{"a whole segment", 1 << 16, 1 << 16},
+				// Segment 15 is stored at bytes 983,280-1,048,831 of
+				// its slice, across the first 1 MiB block boundary.
+				{"inside a segment stored across a 1 MiB boundary", 15<<16 + 60000, 5000},
+				{"first block", 0, 1 << 20},
+				{"across a 4 KiB boundary", 4095, 2},
+				{"across the first 1 MiB boundary", 1<<20 - 10, 20},
+				{"across a 1 MiB boundary inside the second slice", slice + 1<<20 - 3, 6},
+				{"across a slice boundary", slice - 7, 14},
+				{"several blocks over two slices", slice - 1<<20 - 5, 3 << 20},
+				{"all slices", 5, size - 10},
+				{"into the short last segment", size - 999 - 10, 20},
+				{"inside the short last segment", size - 100, 50},
+				{"the end", size - 100, 100},
+				{"past the end", size - 10, 1000},
+				{"from an offset to the end", 2*slice - 1, -1},
+			} {
+				end := size
+				if r.count >= 0 {
+					end = min(r.offset+r.count, size)
+				}
+				out := rc.MustRun(t, "cat", "--offset", fmt.Sprint(r.offset), "--count", fmt.Sprint(r.count), "alice:r/big.bin")
+				if !bytes.Equal([]byte(out), data[r.offset:end]) {
+					t.Errorf("%s (offset %d, count %d): got %d bytes that differ from the %d written there", r.name, r.offset, r.count, len(out), end-r.offset)
+				}
+			}
+		})
 	}
 }
