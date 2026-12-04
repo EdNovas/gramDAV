@@ -1,11 +1,16 @@
 package e2e
 
 import (
+	"bytes"
+	"crypto/sha1"
+	"fmt"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"gramdav/internal/config"
 	"gramdav/internal/gramdavtest"
 	"gramdav/internal/testenv"
 )
@@ -53,4 +58,118 @@ func TestRcloneWritesAFileAndReadsItBack(t *testing.T) {
 	rc.MustRun(t, "copy", local, "alice:media")
 
 	rc.MustRun(t, "check", "--download", local, "alice:media")
+}
+
+// testSliceSize is a slice size that makes files of a few MiB span several
+// slices, with slice boundaries off every 4 KiB and 1 MiB boundary.
+const testSliceSize = 2_700_001
+
+func withSliceSize(n int64) gramdavtest.Option {
+	return gramdavtest.WithConfig(func(c *config.Config) { c.Worker.SliceSize = config.Size(n) })
+}
+
+// sha1sums parses `rclone sha1sum` output into name -> hex.
+func sha1sums(t *testing.T, out string) map[string]string {
+	t.Helper()
+	sums := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		sum, name, ok := strings.Cut(line, "  ")
+		if !ok {
+			t.Fatalf("unexpected sha1sum line %q", line)
+		}
+		sums[name] = sum
+	}
+	return sums
+}
+
+// messageCount is the number of messages in all storage channels.
+func messageCount(s *gramdavtest.Server) int {
+	n := 0
+	for _, ch := range s.Telegram.Channels() {
+		n += len(s.Telegram.Messages(ch.ID))
+	}
+	return n
+}
+
+func TestRcloneWritesFilesOfManySizesInSlicesAndChecksThemWithSHA1(t *testing.T) {
+	s, _, rc := startWithStorage(t, withSliceSize(testSliceSize))
+	files := map[string][]byte{}
+	wantSlices := 0
+	for i, size := range []int{0, 1, 4095, 4096, 1<<20 - 1, 1 << 20, 1<<20 + 1,
+		testSliceSize, testSliceSize + 1, 2*testSliceSize + 12345, 10<<20 + 7, 64 << 20} {
+		files[fmt.Sprintf("f%02d-%d.bin", i, size)] = randomBytes(uint64(i), size)
+		wantSlices += (size + testSliceSize - 1) / testSliceSize
+	}
+	local := writeLocal(t, files)
+
+	rc.MustRun(t, "copy", local, "alice:sizes")
+
+	rc.MustRun(t, "check", local, "alice:sizes")
+	rc.MustRun(t, "check", "--download", local, "alice:sizes")
+	sums := sha1sums(t, rc.MustRun(t, "sha1sum", "alice:sizes"))
+	for name, data := range files {
+		if want := fmt.Sprintf("%x", sha1.Sum(data)); sums[name] != want {
+			t.Errorf("%s: server reports SHA-1 %q, want %s", name, sums[name], want)
+		}
+	}
+	if n := messageCount(s); n != wantSlices {
+		t.Errorf("storage channels hold %d messages, want one per slice: %d", n, wantSlices)
+	}
+}
+
+func TestOverwrittenAndDeletedContentKeepsItsSlicesInTheChannel(t *testing.T) {
+	s, _, rc := startWithStorage(t)
+	first := writeLocal(t, map[string][]byte{"a.bin": randomBytes(1, 300<<10)})
+	second := writeLocal(t, map[string][]byte{"a.bin": randomBytes(2, 200<<10)})
+	rc.MustRun(t, "copy", first, "alice:dir")
+
+	rc.MustRun(t, "copy", second, "alice:dir")
+
+	rc.MustRun(t, "check", "--download", second, "alice:dir")
+	// Old content is only marked deleted: its slices stay in the channel
+	// for the retention period (ticket 08).
+	if n := messageCount(s); n != 2 {
+		t.Errorf("after an overwrite the channels hold %d messages, want the old and the new one", n)
+	}
+
+	rc.MustRun(t, "deletefile", "alice:dir/a.bin")
+
+	assertPaths(t, lsjson(t, rc, "alice:dir"))
+	if n := messageCount(s); n != 2 {
+		t.Errorf("after a delete the channels hold %d messages, want both still", n)
+	}
+}
+
+func TestRcloneCatReadsRangesAcrossBlockAndSliceBoundaries(t *testing.T) {
+	_, _, rc := startWithStorage(t, withSliceSize(testSliceSize))
+	const size = 3*testSliceSize + 999
+	data := randomBytes(7, size)
+	rc.MustRun(t, "copy", writeLocal(t, map[string][]byte{"big.bin": data}), "alice:r")
+	const secondSlice = testSliceSize
+
+	for _, r := range []struct {
+		name          string
+		offset, count int
+	}{
+		{"first byte", 0, 1},
+		{"first block", 0, 1 << 20},
+		{"across a 4 KiB boundary", 4095, 2},
+		{"across the first 1 MiB boundary", 1<<20 - 10, 20},
+		{"across a 1 MiB boundary inside the second slice", secondSlice + 1<<20 - 3, 6},
+		{"across a slice boundary", testSliceSize - 7, 14},
+		{"several blocks over two slices", testSliceSize - 1<<20 - 5, 3 << 20},
+		{"all slices", 5, size - 10},
+		{"the end", size - 100, 100},
+		{"past the end", size - 10, 1000},
+		{"from an offset to the end", 2*testSliceSize - 1, -1},
+	} {
+		end := size
+		if r.count >= 0 {
+			end = min(r.offset+r.count, size)
+		}
+		out := rc.MustRun(t, "cat", "--offset", fmt.Sprint(r.offset), "--count", fmt.Sprint(r.count), "alice:r/big.bin")
+		if !bytes.Equal([]byte(out), data[r.offset:end]) {
+			t.Errorf("%s (offset %d, count %d): got %d bytes that differ from the %d written there", r.name, r.offset, r.count, len(out), end-r.offset)
+		}
+	}
 }
