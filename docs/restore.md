@@ -82,7 +82,7 @@ pg_restore --list /mnt/backup-disk/gramdav/gramdav-20261204T120000Z.dump > /dev/
    gramdav damaged
    ```
 
-   受损文件只能从其他副本重新上传：先删除，再上传。gramDAV 不应作为不可再生数据的唯一副本。
+   受损文件只能从原始来源重新上传：先删除，再上传。gramDAV 不应作为不可再生数据的唯一存放处。
 
 8. **核对 Worker 和存储频道。**
 

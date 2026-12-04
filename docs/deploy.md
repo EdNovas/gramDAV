@@ -14,7 +14,7 @@
 定时任务：rclone move /mnt/local → gramdav:，然后刷新挂载的目录缓存
 ```
 
-gramDAV 不应作为不可再生数据的唯一副本。
+gramDAV 不应作为不可再生数据的唯一存放处。
 
 ## 准备
 
@@ -317,11 +317,11 @@ rclone move /mnt/local gramdav: \
 
 - `--transfers` 同样不超过 Worker 数。
 - `--min-age 15m` 跳过可能还在写入的文件。
-- 每个文件上传成功后，rclone 才删除它的本地副本。上传失败的文件留在本地，下次再传。所有 Worker 都达到每日上限后，新的分块上传会被拒绝（503），大文件留到第二天。
+- 每个文件上传成功后，rclone 才删除本地的这个文件。上传失败的文件留在本地，下次再传。所有 Worker 都达到每日上限后，新的分块上传会被拒绝（503），大文件留到第二天。
 
 ### 刷新挂载的目录缓存
 
-**`rclone move` 之后必须刷新挂载的目录缓存**：本地副本已删除，挂载却还不知道 gramDAV 里多了这个文件，在目录缓存过期（`--dir-cache-time`，默认 5 分钟）之前，文件会从合并目录里暂时消失。
+**`rclone move` 之后必须刷新挂载的目录缓存**：本地文件已删除，挂载却还不知道 gramDAV 里多了这个文件，在目录缓存过期（`--dir-cache-time`，默认 5 分钟）之前，文件会从合并目录里暂时消失。
 
 ```sh
 rclone rc --url http://127.0.0.1:5572/ vfs/refresh recursive=true
@@ -398,7 +398,7 @@ gramdav restore -overwrite 123        # 原路径上已有文件时，替换它�
 
 ## 完整性检查
 
-`serve` 每 30 天（`[integrity] interval`）检查一遍所有切片消息是否还在。`gramdav check` 立即检查一次：`serve` 在运行时由它执行，命令等待结果；`serve` 停止时命令自己连接 Worker 检查。`gramdav damaged` 列出受损文件。读取受损文件会返回错误，不会返回残缺数据；受损文件只能删除后从其他副本重新上传。
+`serve` 每 30 天（`[integrity] interval`）检查一遍所有切片消息是否还在。`gramdav check` 立即检查一次：`serve` 在运行时由它执行，命令等待结果；`serve` 停止时命令自己连接 Worker 检查。`gramdav damaged` 列出受损文件。读取受损文件会返回错误，不会返回残缺数据；受损文件只能删除后从原始来源重新上传。
 
 ## 监控
 
@@ -418,7 +418,7 @@ gramdav restore -overwrite 123        # 原路径上已有文件时，替换它�
 - 每日上限默认 100 GB 是保守猜测，Telegram 没有公布阈值。
 - 单个频道 50 万条消息的上限参考 teldrive 的默认值，没有官方依据。
 - 频道创建者被封后频道会怎样、跨 DC 读取，都没有实测验证。
-- gramDAV 不是备份。不要让它成为不可再生数据的唯一副本。
+- gramDAV 不是备份。不要让它成为不可再生数据的唯一存放处。
 
 ## 检查部署产物
 
