@@ -1,0 +1,24 @@
+# gramDAV config file. `gramdav` reads /etc/gramdav/gramdav.toml unless
+# -config PATH or $GRAMDAV_CONFIG says otherwise.
+#
+# Relative paths are resolved against the directory holding this file.
+# Sizes are written like "64 MiB", "100 GB" or "10 TiB" (KiB/MiB/GiB/TiB are
+# powers of 1024, KB/MB/GB/TB powers of 1000), or as a plain number of bytes.
+
+# The master key protects file keys and Worker sessions. `gramdav init`
+# creates it (permissions 0600) and never overwrites it. Keep it outside the
+# database and keep an offline copy: without it, encrypted files are lost.
+master_key_file = "/var/lib/gramdav/master.key"
+
+[database]
+# PostgreSQL connection string, as a URL or in key=value form.
+url = "postgres://gramdav@localhost/gramdav?sslmode=disable"
+
+[http]
+# Address for the WebDAV endpoint (/dav/files/<user>/) and /healthz.
+# TLS belongs in a reverse proxy in front of gramDAV.
+listen = "127.0.0.1:8080"
+
+[webdav]
+# Total capacity reported to WebDAV clients (rclone about, df on a mount).
+quota = "10 TiB"
