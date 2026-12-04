@@ -55,14 +55,14 @@ type request struct {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	sw := &statusWriter{ResponseWriter: w}
-	user := h.serve(sw, r)
+	credName := h.serve(sw, r)
 	level := slog.LevelDebug
 	if sw.status >= 500 {
 		level = slog.LevelWarn
 	}
 	h.Log.Log(r.Context(), level, "webdav request",
 		"method", r.Method, "path", r.URL.EscapedPath(), "status", sw.status,
-		"credential", user, "duration", time.Since(start))
+		"credential", credName, "duration", time.Since(start))
 }
 
 // serve handles the request and returns the authenticated credential name.
