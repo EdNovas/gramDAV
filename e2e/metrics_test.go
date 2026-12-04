@@ -253,7 +253,7 @@ func TestMetricsCountFloodWaitsOfEachKindOnceAndTellHowLongAWorkerStillWaits(t *
 
 	// A long one while reading: every block request in flight with that
 	// Worker gets it, and the read goes on with the other Worker.
-	read := &floodAccount{n: 1, d: time.Hour}
+	read := &floodWorker{n: 1, d: time.Hour}
 	s.Telegram.Intercept(func(_ context.Context, c fake.Call) error { return read.intercept(c) })
 	if _, body, err := get(t, s, alice, davPath("alice", "film.mkv"), nil); err != nil || !bytes.Equal(body, data) {
 		t.Fatalf("GET film.mkv: %d bytes, err %v", len(body), err)

@@ -20,7 +20,7 @@ import (
 // caps, and what flood waits and lost Workers do to uploads.
 
 // postings watches the slices Telegram is posting: each SendDocument takes
-// latency, and postings records how many each account had in flight at
+// latency, and postings records how many each Worker had in flight at
 // once.
 type postings struct {
 	mu        sync.Mutex
@@ -85,7 +85,7 @@ func TestEachWorkerUploadsOneSliceAtATimeSoConcurrentUploadsGoToDifferentWorkers
 	}
 }
 
-// call is a Telegram call an account made.
+// call is a Telegram call a Worker made.
 type call struct {
 	phone, method string
 	at            time.Time
@@ -127,7 +127,7 @@ func (l *callLog) by(phone string, from time.Time) []call {
 }
 
 // floodOnce answers the nth upload call (SaveFilePart or SendDocument) with
-// flood, and records which account got it and when.
+// flood, and records which Worker got it and when.
 type floodOnce struct {
 	n     int64
 	flood error

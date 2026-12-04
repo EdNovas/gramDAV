@@ -63,7 +63,7 @@ func timedGet(t *testing.T, s *gramdavtest.Server, cred gramdavtest.Credential, 
 }
 
 // blockRequests watches block requests (GetFile): each is held up by hold
-// (latency, say), and blockRequests records how many each account had in
+// (latency, say), and blockRequests records how many each Worker had in
 // flight at once.
 type blockRequests struct {
 	mu   sync.Mutex
@@ -103,7 +103,8 @@ func latency(d time.Duration) func(context.Context) error {
 	}
 }
 
-// phones returns the accounts that have block requests in flight now.
+// phones returns the phones of the Workers that have block requests in
+// flight now.
 func (b *blockRequests) phones() []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -166,10 +167,10 @@ func TestASlowBlockRequestIsSentAgainSoASequentialReadStallsForAboutTheResendThr
 	}
 }
 
-// floodAccount answers the nth block request with a flood wait of d, and
-// every later request of that account too, as Telegram does while an
-// account waits. It records the account and when its wait began.
-type floodAccount struct {
+// floodWorker answers the nth block request with a flood wait of d, and
+// every later request of that Worker too, as Telegram does while a Worker
+// waits. It records the Worker's phone and when its wait began.
+type floodWorker struct {
 	n     int64
 	d     time.Duration
 	calls atomic.Int64
@@ -177,7 +178,7 @@ type floodAccount struct {
 	at    atomic.Value // time.Time
 }
 
-func (f *floodAccount) intercept(c fake.Call) error {
+func (f *floodWorker) intercept(c fake.Call) error {
 	if c.Method != fake.MethodGetFile && c.Method != fake.MethodGetMessages {
 		return nil
 	}
@@ -197,7 +198,7 @@ func TestAReadWhoseWorkerIsFloodWaitedGoesOnAtOnceWithAnotherWorker(t *testing.T
 	data := randomBytes(2, 20<<20+777)
 	path := davPath("alice", "film.mkv")
 	expectStatus(t, s.Do(t, "PUT", path, &alice, nil, string(data)), http.StatusCreated, "PUT")
-	flood := &floodAccount{n: 10, d: 10 * time.Minute}
+	flood := &floodWorker{n: 10, d: 10 * time.Minute}
 	calls := logCalls(s, flood.intercept)
 
 	start := time.Now()
@@ -265,7 +266,7 @@ func TestAReadInTransferWhenEveryWorkerMustWaitLongerThanFourMinutesBreaksTheCon
 	}
 }
 
-// floodEachWorkerOnceAfter answers the first block request of each account
+// floodEachWorkerOnceAfter answers the first block request of each Worker
 // after the first n block requests with a flood wait of d.
 func floodEachWorkerOnceAfter(s *gramdavtest.Server, n int64, d time.Duration) {
 	var blocks atomic.Int64
@@ -395,7 +396,7 @@ func TestAWorkerFetchesBlocksOverAtMostItsDownloadConnectionsAtOnce(t *testing.T
 	defer blocks.mu.Unlock()
 	for phone, peak := range blocks.peak {
 		if peak > 2 {
-			t.Errorf("account %s had %d block requests in flight at once, want at most its 2 download connections", phone, peak)
+			t.Errorf("Worker %s had %d block requests in flight at once, want at most its 2 download connections", phone, peak)
 		}
 	}
 }

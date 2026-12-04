@@ -45,7 +45,7 @@ damaged files: 0
 | `gramdav_worker_daily_cap_bytes` | gauge | `worker` | 该 Worker 的每日上限（`worker.daily_cap`） |
 | `gramdav_worker_uploaded_bytes_total` | counter | `worker` | Telegram 接受的上传分段字节数。`rate()` 即上传速度 |
 | `gramdav_worker_downloaded_bytes_total` | counter | `worker` | Telegram 返回给块请求的字节数，包括重发的请求。`rate()` 即下载速度 |
-| `gramdav_worker_flood_waits_total` | counter | `worker`、`kind` | 限流次数。`kind` 是 `FLOOD_WAIT` 或 `FLOOD_PREMIUM_WAIT`（免费账号被限速）。同时在途的多个请求一起收到的限流只算一次 |
+| `gramdav_worker_flood_waits_total` | counter | `worker`、`kind` | 限流次数。`kind` 是 `FLOOD_WAIT` 或 `FLOOD_PREMIUM_WAIT`（非 Premium 的 Worker 被限速）。同时在途的多个请求一起收到的限流只算一次 |
 | `gramdav_worker_flood_wait_seconds` | gauge | `worker` | 该 Worker 还要等待的秒数，期间不分配任何任务；不在等待时为 0 |
 | `gramdav_worker_uploading_slices` | gauge | `worker` | 正在上传的切片数（不超过 `concurrent_uploads`） |
 | `gramdav_worker_read_streams` | gauge | `worker` | 正在服务的读取流数（不超过 `read_streams`） |

@@ -136,7 +136,7 @@ curl -s http://127.0.0.1:8080/healthz
 
 ## Worker 与存储频道
 
-1. **登录 Worker。** 对每个账号运行一次，名字自取：
+1. **登录 Worker。** 每个要做 Worker 的 Telegram 用户账号运行一次，名字自取：
 
    ```sh
    gramdav worker login alice
@@ -160,7 +160,7 @@ curl -s http://127.0.0.1:8080/healthz
 
 **新增 Worker：** 先 `gramdav worker login carol`（`serve` 可以在运行），再停止 `serve`，运行 `gramdav channel create`，然后启动 `serve`。`channel create` 会给 carol 建 2 个频道，并让所有 Worker 加入所有频道（等于再跑一次 `gramdav channel sync`）。只想让新 Worker 加入已有频道、不建新频道时，运行 `gramdav channel sync`，同样要先停止 `serve`。然后按新的 Worker 数调整 rclone 的 `--transfers`。
 
-**Worker 失效**（账号被封、会话被吊销）时，gramDAV 自动停用它，日志、`/healthz` 和指标 `gramdav_worker_state{state="disabled"}` 都会显示。它建的频道不再接收新文件，但其他 Worker 照常读取。账号还在时，用同一个名字重新 `gramdav worker login` 即可恢复。
+**Worker 失效**（它的 Telegram 账号被封、会话被吊销）时，gramDAV 自动停用它，日志、`/healthz` 和指标 `gramdav_worker_state{state="disabled"}` 都会显示。它建的频道不再接收新文件，但其他 Worker 照常读取。它的 Telegram 账号还在时，用同一个名字重新 `gramdav worker login` 即可恢复。
 
 按 Worker 调整切片大小、同时上传数、每日上限等，见 `gramdav.example.toml` 的 `[worker]` 和 `[workers.NAME]`。
 
@@ -413,8 +413,8 @@ gramdav restore -overwrite 123        # 原路径上已有文件时，替换它�
 
 ## 已知风险
 
-- **免费账号会被限速。** 非 Premium 账号累计上传几十 GB 后，上传和下载都可能收到 `FLOOD_PREMIUM_WAIT`，速度明显下降；Telegram 给 Premium 的提速是上传、下载各 10 倍。阈值和限速后的速度只能在实际使用中观察（指标 `gramdav_worker_flood_waits_total{kind="FLOOD_PREMIUM_WAIT"}`），导入 10–100 TB 的时间取决于此。
-- **换 Worker 和多 Worker 读取都可能被 Telegram 认定为滥用。** Worker 被长时间限流时，上传和读取会换另一个 Worker 继续；开启 `[read] multi_worker` 后，一个读取同时用所有 Worker。这些客观上都是用多个账号分摊限流，账号可能因此被限制或封禁。`multi_worker` 默认关闭，开启前请权衡。只用自己持有的非主号做 Worker。
+- **免费的 Worker 会被限速。** 非 Premium 的 Worker 累计上传几十 GB 后，上传和下载都可能收到 `FLOOD_PREMIUM_WAIT`，速度明显下降；Telegram 给 Premium 的提速是上传、下载各 10 倍。阈值和限速后的速度只能在实际使用中观察（指标 `gramdav_worker_flood_waits_total{kind="FLOOD_PREMIUM_WAIT"}`），导入 10–100 TB 的时间取决于此。
+- **换 Worker 和多 Worker 读取都可能被 Telegram 认定为滥用。** Worker 被长时间限流时，上传和读取会换另一个 Worker 继续；开启 `[read] multi_worker` 后，一个读取同时用所有 Worker。这些客观上都是用多个 Worker 分摊限流，Worker 的 Telegram 账号可能因此被限制或封禁。`multi_worker` 默认关闭，开启前请权衡。只用自己持有的非主号做 Worker。
 - 每日上限默认 100 GB 是保守猜测，Telegram 没有公布阈值。
 - 单个频道 50 万条消息的上限参考 teldrive 的默认值，没有官方依据。
 - 频道创建者被封后频道会怎样、跨 DC 读取，都没有实测验证。
