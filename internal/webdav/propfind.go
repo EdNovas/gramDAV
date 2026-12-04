@@ -21,21 +21,56 @@ var (
 	propResourceType  = xml.Name{Space: nsDAV, Local: "resourcetype"}
 	propLastModified  = xml.Name{Space: nsDAV, Local: "getlastmodified"}
 	propContentLength = xml.Name{Space: nsDAV, Local: "getcontentlength"}
+	propChecksums     = xml.Name{Space: nsOC, Local: "checksums"}
 )
 
 // allProps are the properties returned for <allprop/> or an empty body.
 var allProps = []xml.Name{propResourceType, propLastModified, propContentLength}
 
+// emptySHA1 is the SHA-1 of no bytes: the checksum of every empty file.
+const emptySHA1 = "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+
+// sha1Of returns a file's SHA-1 in hex, if known. rclone's nextcloud mode
+// needs one for every file it writes.
+func sha1Of(n tree.Node) (string, bool) {
+	// Ticket 01 stores no content, so only empty files have a known checksum.
+	if n.IsDir || n.Size != 0 {
+		return "", false
+	}
+	return emptySHA1, true
+}
+
 // propfindBody is a PROPFIND request body.
 type propfindBody struct {
 	XMLName xml.Name  `xml:"DAV: propfind"`
 	AllProp *struct{} `xml:"DAV: allprop"`
-	Prop    *struct {
-		Names []struct {
-			XMLName xml.Name
-		} `xml:",any"`
-	} `xml:"DAV: prop"`
+	Prop    *propList `xml:"DAV: prop"`
 }
+
+// propList is the content of a <prop> element.
+type propList struct {
+	Props []propValue `xml:",any"`
+}
+
+type propValue struct {
+	XMLName xml.Name
+	Value   string `xml:",chardata"`
+}
+
+// propertyUpdate is a PROPPATCH request body.
+type propertyUpdate struct {
+	XMLName xml.Name `xml:"DAV: propertyupdate"`
+	Set     []struct {
+		Prop propList `xml:"DAV: prop"`
+	} `xml:"DAV: set"`
+	Remove []struct {
+		Prop propList `xml:"DAV: prop"`
+	} `xml:"DAV: remove"`
+}
+
+// propLastModifiedSet is the property Nextcloud clients set, in Unix
+// seconds, to change a modification time.
+var propLastModifiedSet = xml.Name{Space: nsDAV, Local: "lastmodified"}
 
 // parsePropfind returns the requested property names; nil means allprop.
 func parsePropfind(r io.Reader) ([]xml.Name, error) {
@@ -50,9 +85,9 @@ func parsePropfind(r io.Reader) ([]xml.Name, error) {
 	if body.Prop == nil || body.AllProp != nil {
 		return nil, nil
 	}
-	names := make([]xml.Name, 0, len(body.Prop.Names))
-	for _, n := range body.Prop.Names {
-		names = append(names, n.XMLName)
+	names := make([]xml.Name, 0, len(body.Prop.Props))
+	for _, p := range body.Prop.Props {
+		names = append(names, p.XMLName)
 	}
 	return names, nil
 }
@@ -166,6 +201,12 @@ func nodeProp(n tree.Node, name xml.Name) (inner string, ok bool) {
 			return "", false
 		}
 		return strconv.FormatInt(n.Size, 10), true
+	case propChecksums:
+		sum, ok := sha1Of(n)
+		if !ok {
+			return "", false
+		}
+		return "<oc:checksum>SHA1:" + sum + "</oc:checksum>", true
 	}
 	return "", false
 }

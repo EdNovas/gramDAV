@@ -73,3 +73,30 @@ func TestMkdirCreatesNestedDirectories(t *testing.T) {
 
 	assertPaths(t, lsjson(t, rc, "alice:", "-R"), "media/", "media/films/")
 }
+
+func TestTouchCreatesEmptyFileWithModTime(t *testing.T) {
+	_, rc := startWithRclone(t)
+
+	rc.MustRun(t, "touch", "-t", "2024-01-02T03:04:05", "alice:notes/empty.txt")
+
+	entries := lsjson(t, rc, "alice:notes")
+	assertPaths(t, entries, "empty.txt")
+	want := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
+	if e := entries[0]; e.Size != 0 || !e.ModTime.Equal(want) {
+		t.Errorf("empty.txt: size %d, modtime %v; want size 0, modtime %v", e.Size, e.ModTime, want)
+	}
+}
+
+func TestTouchExistingFileChangesItsModTime(t *testing.T) {
+	_, rc := startWithRclone(t)
+	rc.MustRun(t, "touch", "-t", "2024-01-02T03:04:05", "alice:empty.txt")
+
+	rc.MustRun(t, "touch", "-t", "2025-06-07T08:09:10", "alice:empty.txt")
+
+	entries := lsjson(t, rc, "alice:")
+	assertPaths(t, entries, "empty.txt")
+	want := time.Date(2025, 6, 7, 8, 9, 10, 0, time.UTC)
+	if e := entries[0]; e.Size != 0 || !e.ModTime.Equal(want) {
+		t.Errorf("empty.txt: size %d, modtime %v; want size 0, modtime %v", e.Size, e.ModTime, want)
+	}
+}

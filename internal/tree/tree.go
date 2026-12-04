@@ -47,6 +47,7 @@ var (
 	ErrExists   = errors.New("already exists")
 	// ErrNoParent means the parent of the path does not exist or is a file.
 	ErrNoParent = errors.New("parent directory does not exist")
+	ErrIsDir    = errors.New("is a directory")
 )
 
 // Store is the directory tree in PostgreSQL.
@@ -186,6 +187,52 @@ func (s *Store) Mkdir(ctx context.Context, p Path, mtime time.Time) error {
 		ON CONFLICT (parent_id, name) DO NOTHING
 		RETURNING id`, parent.id, p.name(), mtime).Scan(&id)
 	return insertError(err)
+}
+
+// PutEmptyFile creates the empty file p, or empties the existing file p, and
+// sets its modification time. created reports whether p is new.
+func (s *Store) PutEmptyFile(ctx context.Context, p Path, mtime time.Time) (created bool, err error) {
+	if len(p) == 0 {
+		return false, ErrIsDir
+	}
+	l, err := resolve(ctx, s.pool, p)
+	if err != nil {
+		return false, err
+	}
+	parent, ok := l.parentDir()
+	if !ok {
+		return false, ErrNoParent
+	}
+	if l.found() && l.target().IsDir {
+		return false, ErrIsDir
+	}
+	// The WHERE clause leaves a directory that appeared meanwhile untouched,
+	// which then returns no row.
+	err = s.pool.QueryRow(ctx, `
+		INSERT INTO nodes (parent_id, name, is_dir, size, mtime) VALUES ($1, $2, false, 0, $3)
+		ON CONFLICT (parent_id, name) DO UPDATE SET size = 0, mtime = EXCLUDED.mtime
+			WHERE NOT nodes.is_dir
+		RETURNING xmax = 0`, parent.id, p.name(), mtime).Scan(&created)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, ErrIsDir
+	}
+	return created, insertError(err)
+}
+
+// SetModTime sets the modification time of p.
+func (s *Store) SetModTime(ctx context.Context, p Path, mtime time.Time) error {
+	n, err := s.Stat(ctx, p)
+	if err != nil {
+		return err
+	}
+	tag, err := s.pool.Exec(ctx, "UPDATE nodes SET mtime = $2 WHERE id = $1", n.id, mtime)
+	if err != nil {
+		return fmt.Errorf("set modification time: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound // deleted meanwhile
+	}
+	return nil
 }
 
 // insertError maps the outcome of inserting a node.

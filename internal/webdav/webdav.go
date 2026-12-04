@@ -12,9 +12,13 @@
 package webdav
 
 import (
+	"encoding/xml"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"gramdav/internal/credential"
@@ -96,6 +100,12 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) string {
 		h.propfind(req)
 	case "MKCOL":
 		h.mkcol(req)
+	case "PUT":
+		h.put(req)
+	case "PROPPATCH":
+		h.proppatch(req)
+	case "PATCH":
+		h.patch(req)
 	default:
 		w.Header().Set("Allow", allowed)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -103,7 +113,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) string {
 	return cred.Name
 }
 
-const allowed = "OPTIONS, PROPFIND, MKCOL"
+const allowed = "OPTIONS, PROPFIND, PROPPATCH, MKCOL, PUT, PATCH"
 
 func isReadMethod(m string) bool {
 	switch m {
@@ -130,7 +140,7 @@ func (h *Handler) fail(q *request, err error) {
 		http.Error(q.w, err.Error(), http.StatusNotFound)
 	case errors.Is(err, tree.ErrNoParent):
 		http.Error(q.w, err.Error(), http.StatusConflict)
-	case errors.Is(err, tree.ErrExists):
+	case errors.Is(err, tree.ErrExists), errors.Is(err, tree.ErrIsDir):
 		http.Error(q.w, err.Error(), http.StatusMethodNotAllowed)
 	default:
 		h.internalError(q.w, q.r, err)
@@ -184,6 +194,107 @@ func (h *Handler) propfind(q *request) {
 	ms.send(q.w)
 }
 
+// proppatch supports one property: setting DAV:lastmodified, the
+// modification time. Like RFC 4918 requires, it applies all or nothing: if
+// any property cannot be changed, none is.
+func (h *Handler) proppatch(q *request) {
+	var body propertyUpdate
+	if err := xml.NewDecoder(q.r.Body).Decode(&body); err != nil {
+		http.Error(q.w, "malformed PROPPATCH body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	var (
+		mtime    time.Time
+		accepted []prop
+		refused  []prop
+		conflict []prop
+	)
+	for _, set := range body.Set {
+		for _, p := range set.Prop.Props {
+			if p.XMLName != propLastModifiedSet {
+				refused = append(refused, prop{name: p.XMLName})
+				continue
+			}
+			t, ok := parseUnixTime(strings.TrimSpace(p.Value))
+			if !ok {
+				conflict = append(conflict, prop{name: p.XMLName})
+				continue
+			}
+			mtime = t
+			accepted = append(accepted, prop{name: p.XMLName})
+		}
+	}
+	for _, rm := range body.Remove {
+		for _, p := range rm.Prop.Props {
+			refused = append(refused, prop{name: p.XMLName})
+		}
+	}
+
+	ms := newMultistatus()
+	ref := q.r.URL.EscapedPath()
+	if len(refused) > 0 || len(conflict) > 0 {
+		ms.response(ref,
+			propstat{status: http.StatusForbidden, props: refused},
+			propstat{status: http.StatusConflict, props: conflict},
+			propstat{status: http.StatusFailedDependency, props: accepted})
+		ms.send(q.w)
+		return
+	}
+	if len(accepted) > 0 {
+		if err := h.Tree.SetModTime(q.r.Context(), q.path.path, mtime); err != nil {
+			h.fail(q, err)
+			return
+		}
+	} else if _, err := h.Tree.Stat(q.r.Context(), q.path.path); err != nil {
+		h.fail(q, err)
+		return
+	}
+	ms.response(ref, propstat{status: http.StatusOK, props: accepted})
+	ms.send(q.w)
+}
+
+// parseUnixTime parses Unix seconds, possibly fractional.
+func parseUnixTime(v string) (time.Time, bool) {
+	sec, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsNaN(sec) || math.IsInf(sec, 0) {
+		return time.Time{}, false
+	}
+	whole, frac := math.Modf(sec)
+	return time.Unix(int64(whole), int64(frac*1e9)), true
+}
+
+// patch implements only Nextcloud's checksum recalculation, PATCH with
+// X-Recalculate-Hash: sha1, which answers with the file's checksum in the
+// OC-Checksum header. rclone's nextcloud mode calls it after every upload and
+// modification time change that leaves it without a checksum.
+func (h *Handler) patch(q *request) {
+	algo := q.r.Header.Get("X-Recalculate-Hash")
+	if algo == "" {
+		http.Error(q.w, "PATCH is only supported with X-Recalculate-Hash", http.StatusNotImplemented)
+		return
+	}
+	if !strings.EqualFold(algo, "sha1") {
+		http.Error(q.w, "only X-Recalculate-Hash: sha1 is supported", http.StatusBadRequest)
+		return
+	}
+	n, err := h.Tree.Stat(q.r.Context(), q.path.path)
+	if err != nil {
+		h.fail(q, err)
+		return
+	}
+	if n.IsDir {
+		http.Error(q.w, "directories have no checksum", http.StatusMethodNotAllowed)
+		return
+	}
+	sum, ok := sha1Of(n)
+	if !ok {
+		http.Error(q.w, "the checksum of this file is unknown", http.StatusNotImplemented)
+		return
+	}
+	q.w.Header().Set("OC-Checksum", "SHA1:"+sum)
+	q.w.WriteHeader(http.StatusOK)
+}
+
 func (h *Handler) mkcol(q *request) {
 	if hasBody(q.r) {
 		http.Error(q.w, "MKCOL with a body is not supported", http.StatusUnsupportedMediaType)
@@ -194,6 +305,38 @@ func (h *Handler) mkcol(q *request) {
 		return
 	}
 	q.w.WriteHeader(http.StatusCreated)
+}
+
+// put creates or empties a file. Only empty files are stored for now: file
+// content arrives in ticket 03.
+func (h *Handler) put(q *request) {
+	if hasBody(q.r) {
+		http.Error(q.w, "storing file content is not implemented yet", http.StatusNotImplemented)
+		return
+	}
+	mtime, fromClient := ocMtime(q.r)
+	created, err := h.Tree.PutEmptyFile(q.r.Context(), q.path.path, mtime)
+	if err != nil {
+		h.fail(q, err)
+		return
+	}
+	if fromClient {
+		q.w.Header().Set("X-OC-Mtime", "accepted")
+	}
+	if created {
+		q.w.WriteHeader(http.StatusCreated)
+	} else {
+		q.w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// ocMtime returns the modification time a client sent in X-OC-Mtime (Unix
+// seconds, possibly fractional), or the current time.
+func ocMtime(r *http.Request) (time.Time, bool) {
+	if t, ok := parseUnixTime(r.Header.Get("X-OC-Mtime")); ok {
+		return t, true
+	}
+	return time.Now(), false
 }
 
 // hasBody reports whether the request carries a non-empty body.
