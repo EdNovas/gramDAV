@@ -1,0 +1,105 @@
+// Package config loads gramDAV's TOML config file.
+//
+// gramdav.example.toml at the repository root documents every key. Relative
+// file paths in the config are resolved against the directory that holds the
+// config file, so a config and its master key can travel together.
+//
+// To add a setting: add a field with a `toml` tag to the right section struct,
+// give it a default in [Default] if it has one, validate it in
+// [Config.validate], and document it in gramdav.example.toml.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/pelletier/go-toml/v2"
+)
+
+// Config is the whole config file.
+type Config struct {
+	// MasterKeyFile is the master key's path, outside the database.
+	MasterKeyFile string   `toml:"master_key_file"`
+	Database      Database `toml:"database"`
+	HTTP          HTTP     `toml:"http"`
+	WebDAV        WebDAV   `toml:"webdav"`
+}
+
+// Database is the [database] section.
+type Database struct {
+	// URL is a PostgreSQL connection string, URL or key=value form.
+	URL string `toml:"url"`
+}
+
+// HTTP is the [http] section.
+type HTTP struct {
+	// Listen is the address the WebDAV and health endpoints listen on.
+	// TLS is left to a reverse proxy.
+	Listen string `toml:"listen"`
+}
+
+// WebDAV is the [webdav] section.
+type WebDAV struct {
+	// Quota is the total capacity reported to WebDAV clients.
+	Quota Size `toml:"quota"`
+}
+
+// Default returns the values used for keys a config file leaves out.
+func Default() Config {
+	return Config{HTTP: HTTP{Listen: "127.0.0.1:8080"}}
+}
+
+// Load reads and validates the config file at path.
+func Load(path string) (Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("read config: %w", err)
+	}
+	cfg := Default()
+	dec := toml.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		var strict *toml.StrictMissingError
+		if errors.As(err, &strict) {
+			return Config{}, fmt.Errorf("config %s: unknown keys:\n%s", path, strict.String())
+		}
+		return Config{}, fmt.Errorf("config %s: %w", path, err)
+	}
+	if err := cfg.validate(); err != nil {
+		return Config{}, fmt.Errorf("config %s: %w", path, err)
+	}
+	if !filepath.IsAbs(cfg.MasterKeyFile) {
+		cfg.MasterKeyFile = filepath.Join(filepath.Dir(path), cfg.MasterKeyFile)
+	}
+	return cfg, nil
+}
+
+// Write writes cfg to path as TOML, creating or replacing the file with
+// permissions 0600. Tests use it to produce config files.
+func Write(path string, cfg Config) error {
+	data, err := toml.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o600)
+}
+
+func (c Config) validate() error {
+	var errs []error
+	if c.MasterKeyFile == "" {
+		errs = append(errs, errors.New("master_key_file is required"))
+	}
+	if c.Database.URL == "" {
+		errs = append(errs, errors.New("database.url is required"))
+	}
+	if c.HTTP.Listen == "" {
+		errs = append(errs, errors.New("http.listen must not be empty"))
+	}
+	if c.WebDAV.Quota <= 0 {
+		errs = append(errs, errors.New("webdav.quota is required and must be positive"))
+	}
+	return errors.Join(errs...)
+}

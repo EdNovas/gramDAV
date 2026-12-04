@@ -1,0 +1,148 @@
+// Package app wires gramDAV together: it is the composition root shared by
+// the gramdav command and the in-process test server, so that tests run
+// exactly what `gramdav serve` runs.
+//
+// Later tickets add their long-running parts (Workers, retention, backups,
+// integrity checks) to [Open] and [Server.Close], and anything tests need to
+// control (clocks, the Telegram fake, shortened time constants) to [Options].
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"gramdav/internal/config"
+	"gramdav/internal/credential"
+	"gramdav/internal/db"
+	"gramdav/internal/masterkey"
+	"gramdav/internal/tree"
+	"gramdav/internal/webdav"
+)
+
+// Options carries dependencies that tests replace. The zero value is what
+// `gramdav serve` uses.
+type Options struct {
+	// Logger defaults to slog.Default().
+	Logger *slog.Logger
+	// QueryTracer observes every database statement; see db.Options.
+	QueryTracer pgx.QueryTracer
+}
+
+func (o Options) logger() *slog.Logger {
+	if o.Logger != nil {
+		return o.Logger
+	}
+	return slog.Default()
+}
+
+// Init creates the master key file and migrates the database. It refuses to
+// run when the master key file already exists.
+func Init(ctx context.Context, cfg config.Config) ([]string, error) {
+	if err := masterkey.Generate(cfg.MasterKeyFile); err != nil {
+		if errors.Is(err, masterkey.ErrExists) {
+			return nil, fmt.Errorf("%w (to apply database migrations on an existing installation, run `gramdav migrate`)", err)
+		}
+		return nil, err
+	}
+	return Migrate(ctx, cfg)
+}
+
+// Migrate applies pending database migrations.
+func Migrate(ctx context.Context, cfg config.Config) ([]string, error) {
+	pool, err := db.Connect(ctx, cfg.Database.URL, db.Options{})
+	if err != nil {
+		return nil, err
+	}
+	defer pool.Close()
+	return db.Migrate(ctx, pool)
+}
+
+// Server is a running gramDAV instance minus its listener.
+type Server struct {
+	pool    *pgxpool.Pool
+	log     *slog.Logger
+	handler http.Handler
+}
+
+// Open loads the master key, connects to the database, applies pending
+// migrations and builds the HTTP handler. It refuses to start without the
+// master key file.
+func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error) {
+	if _, err := masterkey.Load(cfg.MasterKeyFile); err != nil {
+		return nil, err
+	}
+	log := opts.logger()
+	pool, err := db.Connect(ctx, cfg.Database.URL, db.Options{QueryTracer: opts.QueryTracer})
+	if err != nil {
+		return nil, err
+	}
+	applied, err := db.Migrate(ctx, pool)
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+	for _, m := range applied {
+		log.Info("applied database migration", "migration", m)
+	}
+
+	dav := &webdav.Handler{
+		Tree:        tree.NewStore(pool),
+		Credentials: credential.NewStore(pool),
+		Quota:       int64(cfg.WebDAV.Quota),
+		Log:         log,
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/dav/", dav)
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		if err := pool.Ping(ctx); err != nil {
+			log.Warn("health check: database unavailable", "err", err)
+			http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		fmt.Fprintln(w, "ok")
+	})
+	return &Server{pool: pool, log: log, handler: mux}, nil
+}
+
+// Handler returns the HTTP handler for the WebDAV and health endpoints.
+func (s *Server) Handler() http.Handler { return s.handler }
+
+// Serve serves HTTP on ln until ctx is cancelled, then shuts down gracefully.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	srv := &http.Server{
+		Handler:           s.handler,
+		ReadHeaderTimeout: time.Minute,
+		ErrorLog:          slog.NewLogLogger(s.log.Handler(), slog.LevelWarn),
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- srv.Serve(ln) }()
+	s.log.Info("serving", "addr", ln.Addr().String())
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return err
+	}
+	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// Close releases the database pool. Call it after Serve returns.
+func (s *Server) Close() { s.pool.Close() }
