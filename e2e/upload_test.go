@@ -361,6 +361,33 @@ func TestAnUploadNoRequestTouchesForTheIdleTimeoutIsCancelled(t *testing.T) {
 	expectStatus(t, moveUpload(t, s, alice, "up", "a.bin", nil), http.StatusConflict, "MOVE of the idle upload")
 }
 
+func TestTheSlicesOfARefusedPutThatGramdavStoppedBeforeDeletingAreDeletedAfterARestart(t *testing.T) {
+	s, alice, _ := startWithStorage(t)
+	var (
+		hold    atomic.Bool
+		deletes atomic.Int64
+	)
+	hold.Store(true)
+	// Telegram deletes nothing until gramDAV stops.
+	s.Telegram.Intercept(func(ctx context.Context, c fake.Call) error {
+		if c.Method == fake.MethodDeleteMessages && hold.Load() {
+			deletes.Add(1)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	})
+	wrong := fmt.Sprintf("SHA1:%x", sha1.Sum([]byte("something else")))
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "a.bin"), &alice, map[string]string{"OC-Checksum": wrong},
+		string(randomBytes(12, 50<<10))), http.StatusBadRequest, "PUT with a wrong OC-Checksum")
+	eventually(t, "gramDAV deletes the refused slice", func() bool { return deletes.Load() > 0 })
+
+	hold.Store(false)
+	s.Restart(t)
+
+	eventually(t, "the refused slice is deleted", func() bool { return messageCount(s) == 0 })
+}
+
 // uploadPath is the path of name in the upload directory dir of user.
 func uploadPath(user, dir, name string) string {
 	return "/dav/uploads/" + user + "/" + dir + "/" + name

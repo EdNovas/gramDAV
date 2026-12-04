@@ -44,6 +44,39 @@ func (s *Store) insertUpload(ctx context.Context, key uploadKey) (id int64, err 
 	return id, nil
 }
 
+// insertPut records a plain PUT in progress; the sweeper leaves it alone
+// until it is done.
+func (s *Store) insertPut(ctx context.Context) (id int64, err error) {
+	if err := s.o.Pool.QueryRow(ctx, "INSERT INTO uploads (state) VALUES ('active') RETURNING id").Scan(&id); err != nil {
+		return 0, fmt.Errorf("record upload: %w", err)
+	}
+	s.setLive(id, true)
+	return id, nil
+}
+
+// setLive records whether the upload id is still handled by its uploader,
+// which then cleans up after it itself.
+func (s *Store) setLive(id int64, live bool) {
+	s.uploadsMu.Lock()
+	defer s.uploadsMu.Unlock()
+	if live {
+		s.live[id] = true
+	} else {
+		delete(s.live, id)
+	}
+}
+
+// putCommitted is what the transaction that commits the plain PUT id also
+// does: forget the PUT, whose messages are the file's slices from then on.
+func putCommitted(id int64) func(context.Context, pgx.Tx) error {
+	return func(ctx context.Context, tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "DELETE FROM uploads WHERE id = $1", id); err != nil {
+			return fmt.Errorf("forget the upload: %w", err)
+		}
+		return nil
+	}
+}
+
 // dropRecord deletes the record of an upload that never posted anything.
 func (s *Store) dropRecord(id int64) {
 	if _, err := s.o.Pool.Exec(s.bg, "DELETE FROM uploads WHERE id = $1", id); err != nil {
@@ -118,27 +151,34 @@ func (s *Store) forgetCommitted(ctx context.Context, key uploadKey) (bool, error
 }
 
 // discard removes what upload u, which did not become a file because of
-// why, left: its spool directory, the messages it posted (posted are those
-// it knows of) and then its records. What cannot be deleted now stays
-// recorded as aborted, for the sweeper.
+// why, left: its spool directory, then what abort removes.
 func (s *Store) discard(u *upload, why error, posted []tree.Slice) {
 	if err := os.RemoveAll(u.dir); err != nil {
 		s.o.Log.Error("could not remove an upload's spool directory", "dir", u.dir, "err", err)
 	}
+	s.abort(u.id, why.Error(), posted)
+}
+
+// abort removes what the upload id, which did not become a file because of
+// why, posted (posted are the slices its uploader knows of) and then its
+// records. What cannot be deleted now stays recorded as aborted, for the
+// sweeper; once the Store is closing, the upload stays active and the next
+// start aborts it.
+func (s *Store) abort(id int64, why string, posted []tree.Slice) {
 	if s.bg.Err() != nil {
-		s.o.Log.Info("upload stopped; its slices are deleted when gramDAV starts again", "upload_id", u.id)
+		s.o.Log.Info("upload stopped; its slices are deleted when gramDAV starts again", "upload_id", id, "why", why)
 		return
 	}
 	ctx, cancel := context.WithTimeout(s.bg, time.Minute)
 	defer cancel()
-	if _, err := s.o.Pool.Exec(ctx, "UPDATE uploads SET state = 'aborted' WHERE id = $1 AND state = 'active'", u.id); err != nil {
-		s.o.Log.Error("could not record an upload aborted", "upload_id", u.id, "err", err)
+	if _, err := s.o.Pool.Exec(ctx, "UPDATE uploads SET state = 'aborted' WHERE id = $1 AND state = 'active'", id); err != nil {
+		s.o.Log.Error("could not record an upload aborted", "upload_id", id, "err", err)
 	}
 	var known []tree.Location
 	for _, sl := range posted {
 		known = append(known, sl.Locations...)
 	}
-	s.deleteUpload(ctx, u.id, known, why.Error())
+	s.deleteUpload(ctx, id, known, why)
 }
 
 // deleteUpload deletes the messages the aborted upload id posted (those

@@ -546,9 +546,7 @@ func (u *upload) run() {
 	if !committed {
 		u.s.discard(u, why, posted)
 	}
-	u.s.uploadsMu.Lock()
-	delete(u.s.live, u.id)
-	u.s.uploadsMu.Unlock()
+	u.s.setLive(u.id, false)
 }
 
 // next waits for a slice to upload. It returns false once the upload has

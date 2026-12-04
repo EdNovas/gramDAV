@@ -62,11 +62,22 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 	if err != nil {
 		return false, err
 	}
+	// The PUT is recorded, with every slice it posts, until it commits:
+	// what it posted is deleted if it does not, also after a restart.
+	id, err := s.insertPut(ctx)
+	if err != nil {
+		return false, err
+	}
+	abort := func(l tree.Layout, why string) {
+		s.abort(id, why, l.Slices)
+		s.setLive(id, false)
+	}
 
 	// The upload runs on its own goroutine with a context that outlives
 	// the request, fed through a pipe from this one, which alone reads the
 	// body. When this goroutine gives up, it calls abandon; the upload then
-	// deletes what it posted instead of handing it over.
+	// deletes what it posted instead of handing it over. It also does when
+	// it fails.
 	type result struct {
 		layout tree.Layout
 		err    error
@@ -80,13 +91,16 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 		close(abandoned)
 	}
 	s.wg.Go(func() {
-		l, err := s.upload(s.bg, ch, nc.key, pr, o.Size)
+		l, err := s.upload(s.bg, id, ch, nc.key, pr, o.Size)
 		pr.CloseWithError(err)
+		if err != nil {
+			abort(l, "its upload failed: "+err.Error())
+		}
 		select {
 		case results <- result{l, err}:
 		case <-abandoned:
 			if err == nil {
-				s.deleteMessages(ch, l, why)
+				abort(l, why)
 			}
 		}
 	})
@@ -127,16 +141,17 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 	}
 	l := res.layout
 	if l.Size != n {
-		s.wg.Go(func() { s.deleteMessages(ch, l, "it does not match the request body") })
+		s.wg.Go(func() { abort(l, "it does not match the request body") })
 		return false, fmt.Errorf("uploaded %d bytes of a %d-byte body", l.Size, n)
 	}
 	l = nc.layout(l, sum)
 	// Commit even if the client has just gone: the content is complete.
-	created, err = s.o.Tree.PutFile(context.WithoutCancel(ctx), p, mtime, l)
+	created, err = s.o.Tree.PutFileThen(context.WithoutCancel(ctx), p, mtime, l, putCommitted(id))
 	if err != nil {
-		s.wg.Go(func() { s.deleteMessages(ch, l, "storing the file failed: "+err.Error()) })
+		s.wg.Go(func() { abort(l, "storing the file failed: "+err.Error()) })
 		return false, err
 	}
+	s.setLive(id, false)
 	return created, nil
 }
 
@@ -169,17 +184,13 @@ func (b *limitedBody) Read(p []byte) (int, error) {
 // stream, with a Worker chosen per slice and that Worker's slice size. key
 // encrypts them unless it is nil; a slice then holds as many whole
 // encryption segments as fit in the slice size. size is r's length if
-// known, else -1. On failure it deletes the slices it posted. The returned
-// layout has no Format, FileKey or SHA1 yet.
+// known, else -1. It records every slice posted as one of the upload id's.
+// The returned layout, which has no Format, FileKey or SHA1 yet, holds the
+// slices posted also on failure.
 //
-// TODO(05): slices come from the spool instead of a request body.
+// Chunked uploads send slices from the spool instead (upload.send).
 // TODO(06): the scheduler picks the Worker and handles flood waits.
-func (s *Store) upload(ctx context.Context, ch channel.Channel, key *encryption.FileKey, r io.Reader, size int64) (l tree.Layout, err error) {
-	defer func() {
-		if err != nil {
-			s.deleteMessages(ch, l, "its upload failed")
-		}
-	}()
+func (s *Store) upload(ctx context.Context, id int64, ch channel.Channel, key *encryption.FileKey, r io.Reader, size int64) (l tree.Layout, err error) {
 	br := bufio.NewReader(r)
 	for {
 		if _, err := br.Peek(1); errors.Is(err, io.EOF) {
@@ -203,6 +214,9 @@ func (s *Store) upload(ctx context.Context, ch channel.Channel, key *encryption.
 		if sl.Locations != nil {
 			l.Slices = append(l.Slices, sl)
 			l.Size += sl.Size
+			if rerr := s.recordSlice(id, sl); rerr != nil && err == nil {
+				err = rerr
+			}
 		}
 		if err != nil {
 			return l, fmt.Errorf("Worker %s: upload slice %d: %w", w.Name, len(l.Slices), err)
@@ -263,31 +277,6 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.n += int64(n)
 	return n, err
-}
-
-// deleteMessages deletes the messages of slices that did not become part of
-// a file, so that the channel holds no message the database does not know.
-// It runs in the background context; a message it cannot delete is logged
-// as an orphan.
-//
-// TODO: plain PUTs do not record their slices in the database (chunked
-// uploads do, see upload.go), so a crash or a failed delete here leaves
-// orphans.
-func (s *Store) deleteMessages(ch channel.Channel, l tree.Layout, why string) {
-	var ids []int
-	for _, loc := range l.Messages() {
-		ids = append(ids, loc.MessageID)
-	}
-	ctx, cancel := context.WithTimeout(s.bg, time.Minute)
-	defer cancel()
-	if err := s.deleteMessageIDs(ctx, ch, ids); err != nil {
-		s.o.Log.Error("could not delete the slices of content that was not stored; they are orphans in their channel",
-			"why", why, "channel", ch.Title, "telegram_id", ch.TelegramID, "message_ids", ids, "err", err)
-		return
-	}
-	if len(ids) > 0 {
-		s.o.Log.Info("deleted the slices of content that was not stored", "why", why, "channel", ch.Title, "slices", len(l.Slices))
-	}
 }
 
 // deleteMessageIDs deletes the messages ids from ch with a member Worker.
