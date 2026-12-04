@@ -24,7 +24,7 @@ func (s *Store) Uploads(ctx context.Context) (Uploads, error) {
 	var u Uploads
 	err := s.o.Pool.QueryRow(ctx, `
 		SELECT count(*) FILTER (WHERE name IS NOT NULL), count(*) FILTER (WHERE name IS NULL)
-		FROM uploads WHERE state = 'active'`).Scan(&u.Chunked, &u.Plain)
+		FROM uploads WHERE state = $1`, uploadActive).Scan(&u.Chunked, &u.Plain)
 	if err != nil {
 		return Uploads{}, fmt.Errorf("count uploads in progress: %w", err)
 	}

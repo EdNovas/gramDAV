@@ -18,10 +18,24 @@ import (
 // The records of uploads (table uploads, migration 0005) and the sweeper
 // that cleans up after them.
 
+// uploadState is the state of an upload's record (uploads.state).
+type uploadState string
+
+const (
+	// uploadActive: the upload is being received or sent.
+	uploadActive uploadState = "active"
+	// uploadAborted: it ended without becoming a file; the messages it
+	// posted are to be deleted.
+	uploadAborted uploadState = "aborted"
+	// uploadCommitted: it became a file; the record stays for repeated
+	// MOVEs (Options.RepeatedMoveWindow).
+	uploadCommitted uploadState = "committed"
+)
+
 // abortActiveUploads marks every upload that was in progress aborted: the
 // process that ran them is gone, and uploads are never resumed.
 func abortActiveUploads(ctx context.Context, pool *pgxpool.Pool) error {
-	if _, err := pool.Exec(ctx, "UPDATE uploads SET state = 'aborted' WHERE state = 'active'"); err != nil {
+	if _, err := pool.Exec(ctx, "UPDATE uploads SET state = $1 WHERE state = $2", uploadAborted, uploadActive); err != nil {
 		return fmt.Errorf("abort the uploads of the last run: %w", err)
 	}
 	return nil
@@ -31,12 +45,12 @@ func abortActiveUploads(ctx context.Context, pool *pgxpool.Pool) error {
 // the same name.
 func (s *Store) insertUpload(ctx context.Context, key uploadKey) (id int64, err error) {
 	err = pgx.BeginFunc(ctx, s.o.Pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "DELETE FROM uploads WHERE credential = $1 AND name = $2 AND state = 'committed'",
-			key.credential, key.name); err != nil {
+		if _, err := tx.Exec(ctx, "DELETE FROM uploads WHERE credential = $1 AND name = $2 AND state = $3",
+			key.credential, key.name, uploadCommitted); err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx, "INSERT INTO uploads (credential, name, state) VALUES ($1, $2, 'active') RETURNING id",
-			key.credential, key.name).Scan(&id)
+		return tx.QueryRow(ctx, "INSERT INTO uploads (credential, name, state) VALUES ($1, $2, $3) RETURNING id",
+			key.credential, key.name, uploadActive).Scan(&id)
 	})
 	if err != nil {
 		return 0, fmt.Errorf("record upload: %w", err)
@@ -46,7 +60,7 @@ func (s *Store) insertUpload(ctx context.Context, key uploadKey) (id int64, err 
 
 // insertPut records a plain PUT in progress.
 func (s *Store) insertPut(ctx context.Context) (id int64, err error) {
-	if err := s.o.Pool.QueryRow(ctx, "INSERT INTO uploads (state) VALUES ('active') RETURNING id").Scan(&id); err != nil {
+	if err := s.o.Pool.QueryRow(ctx, "INSERT INTO uploads (state) VALUES ($1) RETURNING id", uploadActive).Scan(&id); err != nil {
 		return 0, fmt.Errorf("record upload: %w", err)
 	}
 	return id, nil
@@ -103,8 +117,8 @@ func (s *Store) commitRecord(id int64, dst tree.Path) func(context.Context, pgx.
 	return func(ctx context.Context, tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
 			WITH forget AS (DELETE FROM upload_slices WHERE upload_id = $1)
-			UPDATE uploads SET state = 'committed', destination = $2, committed_at = $3
-			WHERE id = $1 AND state = 'active'`, id, []string(dst), s.o.Now())
+			UPDATE uploads SET state = $4, destination = $2, committed_at = $3
+			WHERE id = $1 AND state = $5`, id, []string(dst), s.o.Now(), uploadCommitted, uploadActive)
 		if err != nil {
 			return fmt.Errorf("record the upload committed: %w", err)
 		}
@@ -120,8 +134,8 @@ func (s *Store) commitRecord(id int64, dst tree.Path) func(context.Context, pgx.
 func (s *Store) committedBefore(ctx context.Context, key uploadKey, dst tree.Path) error {
 	rows, err := s.o.Pool.Query(ctx, `
 		SELECT destination FROM uploads
-		WHERE credential = $1 AND name = $2 AND state = 'committed' AND committed_at > $3`,
-		key.credential, key.name, s.o.Now().Add(-s.o.RepeatedMoveWindow))
+		WHERE credential = $1 AND name = $2 AND state = $4 AND committed_at > $3`,
+		key.credential, key.name, s.o.Now().Add(-s.o.RepeatedMoveWindow), uploadCommitted)
 	if err != nil {
 		return fmt.Errorf("look up committed upload: %w", err)
 	}
@@ -140,8 +154,8 @@ func (s *Store) committedBefore(ctx context.Context, key uploadKey, dst tree.Pat
 // forgetCommitted deletes the record of the committed upload key and
 // reports whether there was one.
 func (s *Store) forgetCommitted(ctx context.Context, key uploadKey) (bool, error) {
-	tag, err := s.o.Pool.Exec(ctx, "DELETE FROM uploads WHERE credential = $1 AND name = $2 AND state = 'committed'",
-		key.credential, key.name)
+	tag, err := s.o.Pool.Exec(ctx, "DELETE FROM uploads WHERE credential = $1 AND name = $2 AND state = $3",
+		key.credential, key.name, uploadCommitted)
 	if err != nil {
 		return false, fmt.Errorf("forget committed upload: %w", err)
 	}
@@ -169,7 +183,7 @@ func (s *Store) abort(id int64, why string, posted []tree.Slice) {
 	}
 	ctx, cancel := context.WithTimeout(s.bg, time.Minute)
 	defer cancel()
-	if _, err := s.o.Pool.Exec(ctx, "UPDATE uploads SET state = 'aborted' WHERE id = $1 AND state = 'active'", id); err != nil {
+	if _, err := s.o.Pool.Exec(ctx, "UPDATE uploads SET state = $2 WHERE id = $1 AND state = $3", id, uploadAborted, uploadActive); err != nil {
 		s.o.Log.Error("could not record an upload aborted", "upload_id", id, "err", err)
 	}
 	var known []tree.Location
@@ -281,11 +295,11 @@ func (s *Store) sweepOnce() {
 	s.uploadsMu.Unlock()
 
 	ctx := s.bg
-	if _, err := s.o.Pool.Exec(ctx, "DELETE FROM uploads WHERE state = 'committed' AND committed_at <= $1",
-		now.Add(-s.o.RepeatedMoveWindow)); err != nil && ctx.Err() == nil {
+	if _, err := s.o.Pool.Exec(ctx, "DELETE FROM uploads WHERE state = $1 AND committed_at <= $2",
+		uploadCommitted, now.Add(-s.o.RepeatedMoveWindow)); err != nil && ctx.Err() == nil {
 		s.o.Log.Warn("could not forget old committed uploads", "err", err)
 	}
-	rows, err := s.o.Pool.Query(ctx, "SELECT id FROM uploads WHERE state = 'aborted' ORDER BY id")
+	rows, err := s.o.Pool.Query(ctx, "SELECT id FROM uploads WHERE state = $1 ORDER BY id", uploadAborted)
 	if err == nil {
 		var ids []int64
 		ids, err = pgx.CollectRows(rows, pgx.RowTo[int64])
