@@ -53,6 +53,9 @@ type Server struct {
 	statements statementCounter
 	logger     *slog.Logger
 	phones     map[string]string
+	// app is what the server is opened with; stop shuts it down.
+	app  app.Options
+	stop func()
 }
 
 // Credential is an access credential with its password.
@@ -67,22 +70,6 @@ type options struct {
 	clientWait    time.Duration
 	purgeInterval time.Duration
 	workers       []string
-}
-
-// Clock is a clock that runs with the real one and that a test can move
-// forward.
-type Clock struct{ offset atomic.Int64 }
-
-// Now returns the clock's time.
-func (c *Clock) Now() time.Time { return time.Now().Add(time.Duration(c.offset.Load())) }
-
-// Advance moves the clock forward by d.
-func (c *Clock) Advance(d time.Duration) { c.offset.Add(int64(d)) }
-
-// WithPurgeInterval makes the server look for content whose retention
-// period is over every d (hourly in production).
-func WithPurgeInterval(d time.Duration) Option {
-	return func(o *options) { o.purgeInterval = d }
 }
 
 // Option changes how Start sets up the server.
@@ -112,6 +99,22 @@ func WithClientWait(d time.Duration) Option {
 func WithWorkers(names ...string) Option {
 	return func(o *options) { o.workers = append(o.workers, names...) }
 }
+
+// WithPurgeInterval makes the server look for content whose retention
+// period is over every d (hourly in production).
+func WithPurgeInterval(d time.Duration) Option {
+	return func(o *options) { o.purgeInterval = d }
+}
+
+// Clock is a clock that runs with the real one and that a test can move
+// forward.
+type Clock struct{ offset atomic.Int64 }
+
+// Now returns the clock's time.
+func (c *Clock) Now() time.Time { return time.Now().Add(time.Duration(c.offset.Load())) }
+
+// Advance moves the clock forward by d.
+func (c *Clock) Advance(d time.Duration) { c.offset.Add(int64(d)) }
 
 // DefaultQuota is the quota a test server reports unless WithConfig changes it.
 const DefaultQuota config.Size = 1 << 40
@@ -160,8 +163,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 		}
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	srv, err := app.Open(ctx, loaded, app.Options{
+	s.app = app.Options{
 		Logger:        s.logger,
 		QueryTracer:   &s.statements,
 		Telegram:      s.Telegram,
@@ -169,12 +171,23 @@ func Start(t testing.TB, opts ...Option) *Server {
 		ClientWait:    o.clientWait,
 		Now:           s.Clock.Now,
 		PurgeInterval: o.purgeInterval,
-	})
+	}
+	s.stop = func() {}
+	t.Cleanup(func() { s.stop() })
+	s.serve(t, "127.0.0.1:0")
+	return s
+}
+
+// serve opens the server and serves it on addr until s.stop is called.
+func (s *Server) serve(t testing.TB, addr string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	srv, err := app.Open(ctx, s.Config, s.app)
 	if err != nil {
 		cancel()
 		t.Fatalf("start gramdav: %v", err)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		cancel()
 		srv.Close()
@@ -183,14 +196,23 @@ func Start(t testing.TB, opts ...Option) *Server {
 	s.URL = "http://" + ln.Addr().String()
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ctx, ln) }()
-	t.Cleanup(func() {
+	s.stop = func() {
+		s.stop = func() {}
 		cancel()
 		if err := <-done; err != nil {
 			t.Errorf("gramdav serve: %v", err)
 		}
 		srv.Close()
-	})
-	return s
+	}
+}
+
+// Restart shuts the server down and starts it again at the same URL, with
+// the same database, config, fake Telegram and clock, as when `gramdav
+// serve` is restarted.
+func (s *Server) Restart(t testing.TB) {
+	t.Helper()
+	s.stop()
+	s.serve(t, strings.TrimPrefix(s.URL, "http://"))
 }
 
 // CLI runs a gramdav command against this server's config and fake

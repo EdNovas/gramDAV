@@ -210,6 +210,47 @@ func TestContentIsPurgedFromChannelsAndDatabaseOnlyAfterTheRetentionPeriod(t *te
 	}
 }
 
+func TestPurgeInterruptedByARestartLeavesNoRecordOfDeletedMessages(t *testing.T) {
+	// 150 slices: the purge deletes 100 messages, then the server stops
+	// while it deletes the other 50.
+	s, alice, _ := startWithStorage(t, withSliceSize(1000), gramdavtest.WithPurgeInterval(20*time.Millisecond))
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "a.bin"), &alice, nil, string(randomBytes(1, 150_000))), http.StatusCreated, "PUT a.bin")
+	expectStatus(t, s.Do(t, "DELETE", davPath("alice", "a.bin"), &alice, nil, ""), http.StatusNoContent, "DELETE a.bin")
+	id := retainedAt(t, s, "/a.bin")["ID"]
+	var deletes atomic.Int64
+	interrupted := make(chan struct{})
+	s.Telegram.Intercept(func(ctx context.Context, c fake.Call) error {
+		if c.Method == fake.MethodDeleteMessages && deletes.Add(1) == 2 {
+			close(interrupted)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	})
+
+	s.Clock.Advance(retention + time.Minute)
+	<-interrupted
+
+	if n := messageCount(s); n != 50 {
+		t.Fatalf("when the purge is interrupted the channels hold %d messages, want 50", n)
+	}
+	if _, err := s.CLI(t, "restore", id); err == nil {
+		t.Error("restore of content whose messages are partly deleted succeeded")
+	}
+	if rows := retained(t, s); len(rows) != 0 {
+		t.Errorf("restore list shows content whose messages are partly deleted: %v", rows)
+	}
+
+	s.Restart(t)
+
+	eventually(t, "the restarted server finishes the purge", func() bool {
+		return messageCount(s) == 0 && recordedMessages(t, s) == 0
+	})
+	if exists(t, s, alice, "a.bin") {
+		t.Error("a.bin is back after the restart")
+	}
+}
+
 func TestPurgeWaitsOutFloodWaitsWhileReadsAndWritesGoOn(t *testing.T) {
 	s, alice, _ := startWithStorage(t, gramdavtest.WithPurgeInterval(20*time.Millisecond))
 	expectStatus(t, s.Do(t, "PUT", davPath("alice", "old.bin"), &alice, nil, "old"), http.StatusCreated, "PUT old.bin")
