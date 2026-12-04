@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"context"
 	"crypto/sha1"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"gramdav/internal/gramdavtest"
+	"gramdav/internal/telegram/fake"
 )
 
 // Chunked uploads (Nextcloud protocol, ADR-0004): rclone uploads files
@@ -145,6 +147,82 @@ func TestAChunkWhoseFirstAttemptBreaksOffIsSentAgainAndTheUploadSucceeds(t *test
 	if got := broken.puts.Load(); got != 3 {
 		t.Errorf("rclone sent %d chunk PUTs, want both chunks and the broken one again", got)
 	}
+	if got, want := messageCount(s), slicesOf(chunkedSize); got != want {
+		t.Errorf("storage channels hold %d messages, want one per slice: %d", got, want)
+	}
+	expectEmptySpool(t, s)
+}
+
+// statusRecorder records the status a handler answers with.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if r.status == 0 {
+		r.status = code
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+// countStatuses returns a middleware that calls count with the status of
+// every request that match accepts.
+func countStatuses(match func(*http.Request) bool, count func(status int)) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !match(r) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			rec := &statusRecorder{ResponseWriter: w}
+			next.ServeHTTP(rec, r)
+			count(rec.status)
+		})
+	}
+}
+
+func isUploadMove(r *http.Request) bool {
+	return r.Method == "MOVE" && strings.HasPrefix(r.URL.Path, "/dav/uploads/")
+}
+
+func TestMoveAnswers423WhileTelegramIsSlowToConfirmTheLastSlicesAndThenSucceeds(t *testing.T) {
+	var (
+		moved   atomic.Bool
+		locked  atomic.Int64
+		release = make(chan struct{})
+	)
+	s, _, rc := startWithStorage(t, withSliceSize(testSliceSize), gramdavtest.WithClientWait(300*time.Millisecond),
+		gramdavtest.WithMiddleware(countStatuses(func(r *http.Request) bool {
+			if isUploadMove(r) {
+				moved.Store(true)
+			}
+			return isUploadMove(r)
+		}, func(status int) {
+			if status == http.StatusLocked && locked.Add(1) == 2 {
+				close(release)
+			}
+		})))
+	// Telegram posts nothing sent after the first MOVE until two MOVEs were
+	// answered 423.
+	s.Telegram.Intercept(func(ctx context.Context, c fake.Call) error {
+		if c.Method == fake.MethodSendDocument && moved.Load() {
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	})
+	local := writeLocal(t, map[string][]byte{"big.bin": randomBytes(6, chunkedSize)})
+
+	rc.MustRun(t, "copy", local, "alice:media", "--low-level-retries", "10")
+
+	if got := locked.Load(); got < 2 {
+		t.Errorf("%d MOVEs were answered 423, want at least 2", got)
+	}
+	rc.MustRun(t, "check", "--download", local, "alice:media")
 	if got, want := messageCount(s), slicesOf(chunkedSize); got != want {
 		t.Errorf("storage channels hold %d messages, want one per slice: %d", got, want)
 	}
