@@ -159,6 +159,37 @@ func Start(t testing.TB, opts ...Option) *Server {
 	return s
 }
 
+// Reopen starts a second server with this server's config, master key and
+// fake Telegram, but on the database at databaseURL, which must already hold
+// gramDAV's metadata (a restored backup, for example). It does not run init.
+func (s *Server) Reopen(t testing.TB, databaseURL string) *Server {
+	t.Helper()
+	cfg := s.Config
+	cfg.Database.URL = databaseURL
+	r := &Server{
+		ConfigPath: filepath.Join(t.TempDir(), "gramdav.toml"),
+		Telegram:   s.Telegram,
+		logger:     s.logger,
+		phones:     s.phones,
+		app:        s.app,
+	}
+	if err := config.Write(r.ConfigPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := config.Load(r.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Config = loaded
+	t.Cleanup(func() {
+		if r.stop != nil {
+			r.stop(t)
+		}
+	})
+	r.serve(t, "127.0.0.1:0")
+	return r
+}
+
 // serve opens the server with s.Config and serves it on addr.
 func (s *Server) serve(t testing.TB, addr string) {
 	t.Helper()

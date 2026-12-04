@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 
@@ -36,6 +37,7 @@ type Config struct {
 	// Workers overrides settings for single Workers, by Worker name.
 	Workers    map[string]WorkerOverride `toml:"workers"`
 	Encryption Encryption                `toml:"encryption"`
+	Backup     Backup                    `toml:"backup"`
 }
 
 // Encryption is the [encryption] section.
@@ -43,6 +45,23 @@ type Encryption struct {
 	// Enabled makes new content encrypted (ADR-0006). Each file records
 	// whether it is, so turning this off leaves encrypted files readable.
 	Enabled bool `toml:"enabled"`
+}
+
+// Backup is the [backup] section: metadata backups with pg_dump (ADR-0003).
+type Backup struct {
+	// Dir is where backups go, on another physical disk than the database.
+	// Empty turns scheduled backups off. gramDAV never creates it, so that
+	// an unmounted backup disk is a failure rather than a silent write to
+	// the wrong disk.
+	Dir string `toml:"dir"`
+	// Interval is how often serve backs up.
+	Interval Duration `toml:"interval"`
+	// Retention is how long backups are kept; older ones are deleted after
+	// each successful backup.
+	Retention Duration `toml:"retention"`
+	// PgDump is the pg_dump program, a path or a name looked up in PATH.
+	// Its major version must not be older than the database server's.
+	PgDump string `toml:"pg_dump"`
 }
 
 // Telegram is the [telegram] section: the API credentials from
@@ -115,6 +134,11 @@ func Default() Config {
 		Worker:   Worker{SliceSize: 1 << 30},
 
 		Encryption: Encryption{Enabled: true},
+		Backup: Backup{
+			Interval:  Duration(6 * time.Hour),
+			Retention: Duration(14 * 24 * time.Hour),
+			PgDump:    "pg_dump",
+		},
 	}
 }
 
@@ -139,6 +163,9 @@ func Load(path string) (Config, error) {
 	}
 	if !filepath.IsAbs(cfg.MasterKeyFile) {
 		cfg.MasterKeyFile = filepath.Join(filepath.Dir(path), cfg.MasterKeyFile)
+	}
+	if cfg.Backup.Dir != "" && !filepath.IsAbs(cfg.Backup.Dir) {
+		cfg.Backup.Dir = filepath.Join(filepath.Dir(path), cfg.Backup.Dir)
 	}
 	return cfg, nil
 }
@@ -178,6 +205,15 @@ func (c Config) validate() error {
 	}
 	if c.Worker.SliceSize <= 0 {
 		errs = append(errs, errors.New("worker.slice_size must be positive"))
+	}
+	if c.Backup.Interval <= 0 {
+		errs = append(errs, errors.New("backup.interval must be positive"))
+	}
+	if c.Backup.Retention <= 0 {
+		errs = append(errs, errors.New("backup.retention must be positive"))
+	}
+	if c.Backup.PgDump == "" {
+		errs = append(errs, errors.New("backup.pg_dump must not be empty"))
 	}
 	for name, o := range c.Workers {
 		if o.SliceSize < 0 {

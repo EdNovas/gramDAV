@@ -47,6 +47,8 @@ Commands:
   channel sync                 make every active Worker a member and admin of
                                every storage channel; run it after adding a Worker
   channel list                 list storage channels
+  backup                       back the database up with pg_dump into [backup] dir,
+                               then delete backups older than [backup] retention
 
 Every command takes -config PATH (default $GRAMDAV_CONFIG, else ` + DefaultConfigPath + `).
 `
@@ -104,6 +106,8 @@ func (e Env) Run(ctx context.Context, args []string) error {
 		return c.worker(ctx, rest)
 	case "channel":
 		return c.channel(ctx, rest)
+	case "backup":
+		return c.backup(ctx, rest)
 	case "help":
 		fmt.Fprint(stdout, usage)
 		return nil
