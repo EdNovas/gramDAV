@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -192,6 +193,20 @@ func TestRawRangeRequests(t *testing.T) {
 	}
 }
 
+func TestPutWithContentWhereNoFileCanBeIsRefusedBeforeUploading(t *testing.T) {
+	s, alice, _ := startWithStorage(t)
+	expectStatus(t, s.Do(t, "MKCOL", davPath("alice", "dir"), &alice, nil, ""), http.StatusCreated, "MKCOL dir")
+
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "missing/a.bin"), &alice, nil, "content"),
+		http.StatusConflict, "PUT into a missing directory")
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "dir"), &alice, nil, "content"),
+		http.StatusMethodNotAllowed, "PUT onto a directory")
+
+	if n := messageCount(s); n != 0 {
+		t.Errorf("refused PUTs left %d messages in the channels", n)
+	}
+}
+
 func TestGetOfAFileWhoseSliceIsGoneFails(t *testing.T) {
 	s, alice, _ := startWithStorage(t)
 	expectStatus(t, s.Do(t, "PUT", davPath("alice", "a.bin"), &alice, nil, "some content"), http.StatusCreated, "PUT")
@@ -221,6 +236,13 @@ func TestOverwrittenAndDeletedContentKeepsItsSlicesInTheChannel(t *testing.T) {
 	// for the retention period (ticket 08).
 	if n := messageCount(s); n != 2 {
 		t.Errorf("after an overwrite the channels hold %d messages, want the old and the new one", n)
+	}
+	var about struct{ Used int64 }
+	if err := json.Unmarshal([]byte(rc.MustRun(t, "about", "--json", "alice:")), &about); err != nil {
+		t.Fatal(err)
+	}
+	if about.Used != 200<<10 {
+		t.Errorf("quota used = %d, want only the current file's 200 KiB", about.Used)
 	}
 
 	rc.MustRun(t, "deletefile", "alice:dir/a.bin")

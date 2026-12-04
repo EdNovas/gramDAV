@@ -150,7 +150,7 @@ func TestAboutReportsConfiguredQuota(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &about); err != nil {
 		t.Fatalf("parse about output %q: %v", out, err)
 	}
-	// Every file is empty until file content arrives (ticket 03).
+	// The only file is empty; content_test.go checks usage with content.
 	if about.Total != 3<<40 || about.Used != 0 || about.Free != 3<<40 {
 		t.Errorf("about = %+v, want total = free = 3 TiB, used = 0", about)
 	}
