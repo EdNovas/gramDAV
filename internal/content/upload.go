@@ -139,7 +139,10 @@ func (s *Store) BeginUpload(ctx context.Context, credential, name string) error 
 	s.uploadsMu.Lock()
 	defer s.uploadsMu.Unlock()
 	if u := s.uploads[key]; u != nil {
-		if u.failure() == nil {
+		u.mu.Lock()
+		failed := u.failure() != nil
+		u.mu.Unlock()
+		if !failed {
 			return ErrUploadExists
 		}
 		delete(s.uploads, key)
