@@ -229,8 +229,8 @@ func insertContent(ctx context.Context, tx pgx.Tx, l Layout) (*int64, error) {
 }
 
 // Layout returns how the content of file n is stored. Content stays readable
-// after it is retired (until ticket 08 cleans it up), so a read that started
-// before an overwrite can finish.
+// after it is retired (until it is purged), so a read that started before an
+// overwrite can finish.
 func (s *Store) Layout(ctx context.Context, n Node) (Layout, error) {
 	if n.IsDir {
 		return Layout{}, ErrIsDir

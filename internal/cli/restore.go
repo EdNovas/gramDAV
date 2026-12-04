@@ -99,6 +99,10 @@ func (c command) restore(ctx context.Context, args []string) error {
 			err = fmt.Errorf("%s exists; restore with -overwrite to replace it, or elsewhere with -to PATH", showPath(p))
 		case errors.Is(err, tree.ErrIsDir):
 			err = fmt.Errorf("%s is a directory", showPath(p))
+		case errors.Is(err, tree.ErrNoParent):
+			err = fmt.Errorf("a file is in the way of the directories above %s", showPath(p))
+		case errors.Is(err, tree.ErrNotRetained):
+			err = fmt.Errorf("%w (see `gramdav restore list`)", err)
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("restore %d: %w", id, err))

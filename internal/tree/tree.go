@@ -16,6 +16,11 @@
 //
 // A file's content is described by its [Layout]: which slices (storage
 // channel messages) hold which bytes. See content.go.
+//
+// Content a file loses (deleted, overwritten, replaced by a move) is not
+// thrown away but retired: it stays restorable for the retention period
+// ([Store.Retained], [Store.Restore]) and is then purged
+// (gramdav/internal/retention). See retention.go.
 package tree
 
 import (
