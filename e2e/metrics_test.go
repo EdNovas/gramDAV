@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -267,4 +269,75 @@ func TestMetricsCountFloodWaitsOfEachKindOnceAndTellHowLongAWorkerStillWaits(t *
 		t.Errorf("%s waits %v s more, say the metrics; it was told to wait an hour %v ago", waiting, left, since)
 	}
 	expectMetric(t, m, 0, "gramdav_worker_flood_wait_seconds", "worker", map[string]string{"w1": "w2", "w2": "w1"}[waiting])
+}
+
+// putAsync PUTs data to path as cred in the background and sends the
+// response status, or 0 if the request failed, on the returned channel.
+func putAsync(s *gramdavtest.Server, cred gramdavtest.Credential, path string, data []byte) <-chan int {
+	done := make(chan int, 1)
+	go func() {
+		req, err := http.NewRequest("PUT", s.URL+path, bytes.NewReader(data))
+		if err != nil {
+			done <- 0
+			return
+		}
+		req.SetBasicAuth(cred.Name, cred.Password)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			done <- 0
+			return
+		}
+		resp.Body.Close()
+		done <- resp.StatusCode
+	}()
+	return done
+}
+
+func TestMetricsReportUploadsInProgressTheSlicesEachWorkerUploadsAndWhatTheSpoolHolds(t *testing.T) {
+	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize))
+	m := scrape(t, s)
+	expectMetric(t, m, 0, "gramdav_uploads_in_progress", "kind", "chunked")
+	expectMetric(t, m, 0, "gramdav_uploads_in_progress", "kind", "plain")
+	expectMetric(t, m, 0, "gramdav_spool_bytes")
+	var held atomic.Bool
+	held.Store(true)
+	release := make(chan struct{})
+	letGo := sync.OnceFunc(func() { held.Store(false); close(release) })
+	t.Cleanup(letGo)
+	holdSendDocument(s, held.Load, release)
+
+	// A chunked upload whose first slice Telegram has not posted yet: the
+	// spool holds all of its chunk, a slice and a half.
+	chunkData := randomBytes(13, testSliceBytes+testSliceBytes/2)
+	expectStatus(t, s.Do(t, "MKCOL", uploadPath("alice", "up", ""), &alice, nil, ""), http.StatusCreated, "MKCOL")
+	expectStatus(t, s.Do(t, "PUT", uploadPath("alice", "up", chunk(0, len(chunkData)-1)), &alice, nil, string(chunkData)),
+		http.StatusCreated, "PUT chunk")
+	// And a plain PUT waiting for Telegram too.
+	plain := putAsync(s, alice, davPath("alice", "small.bin"), randomBytes(14, 1<<20))
+
+	eventually(t, "/metrics reports both uploads in progress", func() bool {
+		m := scrape(t, s)
+		chunked, _ := m.value("gramdav_uploads_in_progress", "kind", "chunked")
+		plain, _ := m.value("gramdav_uploads_in_progress", "kind", "plain")
+		return chunked == 1 && plain == 1
+	})
+	m = scrape(t, s)
+	expectMetric(t, m, float64(len(chunkData)), "gramdav_spool_bytes")
+	for _, w := range []string{"w1", "w2"} {
+		// One slice each: every Worker uploads one at a time.
+		expectMetric(t, m, 1, "gramdav_worker_uploading_slices", "worker", w)
+	}
+
+	letGo()
+	if status := <-plain; status != http.StatusCreated {
+		t.Errorf("plain PUT: status %d, want 201", status)
+	}
+	expectStatus(t, s.Do(t, "DELETE", uploadPath("alice", "up", ""), &alice, nil, ""), http.StatusNoContent, "DELETE upload")
+	eventually(t, "/metrics reports no upload in progress and an empty spool", func() bool {
+		m := scrape(t, s)
+		chunked, _ := m.value("gramdav_uploads_in_progress", "kind", "chunked")
+		plain, _ := m.value("gramdav_uploads_in_progress", "kind", "plain")
+		spool, _ := m.value("gramdav_spool_bytes")
+		return chunked == 0 && plain == 0 && spool == 0 && m.sumOver(t, "gramdav_worker_uploading_slices", "w1", "w2") == 0
+	})
 }

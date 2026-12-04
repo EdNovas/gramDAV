@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"gramdav/internal/config"
+	"gramdav/internal/content"
 	"gramdav/internal/schedule"
 	"gramdav/internal/worker"
 )
@@ -23,6 +24,7 @@ type Sources struct {
 	Config   config.Config
 	Workers  *worker.Manager
 	Schedule *schedule.Scheduler
+	Content  *content.Store
 	Log      *slog.Logger
 }
 
@@ -44,11 +46,15 @@ func Handler(src Sources) http.Handler {
 
 // collect computes every metric.
 func (src Sources) collect(ctx context.Context) ([]*family, error) {
-	workers, err := src.workers(ctx)
-	if err != nil {
-		return nil, err
+	var all []*family
+	for _, group := range []func(context.Context) ([]*family, error){src.workers, src.uploads} {
+		fs, err := group(ctx)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, fs...)
 	}
-	return workers, nil
+	return all, nil
 }
 
 // workers are the metrics of each Worker.
@@ -77,9 +83,15 @@ func (src Sources) workers(ctx context.Context) ([]*family, error) {
 		"Flood waits Telegram told the Worker since serve started, by kind: FLOOD_WAIT, or FLOOD_PREMIUM_WAIT (free accounts throttled). Requests in flight at once that all get one count once.")
 	floodLeft := gauge("gramdav_worker_flood_wait_seconds",
 		"Seconds the Worker must still wait for Telegram (flood wait) and gets no task; 0 when it is not waiting.")
+	uploading := gauge("gramdav_worker_uploading_slices",
+		"Slices the Worker is uploading now (at most worker.concurrent_uploads).")
+	reading := gauge("gramdav_worker_read_streams",
+		"Read streams (GETs) the Worker serves now (at most worker.read_streams).")
 	now := time.Now()
 	for _, i := range infos {
 		st := states[i.ID]
+		uploading.add(float64(st.Uploading), "worker", i.Name)
+		reading.add(float64(st.Reading), "worker", i.Name)
 		floods.add(float64(st.FloodWaits), "worker", i.Name, "kind", "FLOOD_WAIT")
 		floods.add(float64(st.PremiumFloodWaits), "worker", i.Name, "kind", "FLOOD_PREMIUM_WAIT")
 		floodLeft.add(max(st.FloodedUntil.Sub(now), 0).Seconds(), "worker", i.Name)
@@ -103,6 +115,23 @@ func (src Sources) workers(ctx context.Context) ([]*family, error) {
 	}
 	return []*family{
 		gauge("gramdav_workers_connected", "Workers connected to Telegram and in use.").add(float64(len(connected))),
-		state, today, dailyCap, uploaded, downloaded, floods, floodLeft,
+		state, today, dailyCap, uploaded, downloaded, floods, floodLeft, uploading, reading,
+	}, nil
+}
+
+// uploads are the metrics of uploads in progress.
+func (src Sources) uploads(ctx context.Context) ([]*family, error) {
+	u, err := src.Content.Uploads(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return []*family{
+		gauge("gramdav_uploads_in_progress",
+			"Uploads in progress: chunked (large files, rclone's nextcloud chunked upload) and plain (PUTs of small files).").
+			add(float64(u.Chunked), "kind", "chunked").
+			add(float64(u.Plain), "kind", "plain"),
+		gauge("gramdav_spool_bytes",
+			"Bytes in the spool (upload.spool_dir): chunked uploads received and not yet confirmed by Telegram.").
+			add(float64(u.SpoolBytes)),
 	}, nil
 }

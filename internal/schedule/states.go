@@ -4,6 +4,9 @@ import "time"
 
 // WorkerState is what the scheduler knows about a Worker now, for metrics.
 type WorkerState struct {
+	// Uploading is how many slices the Worker is uploading, Reading how
+	// many read streams it serves.
+	Uploading, Reading int
 	// UploadedToday is what counts toward the Worker's daily cap today:
 	// the bytes of the upload parts of the slices it finished uploading.
 	UploadedToday int64
@@ -25,6 +28,8 @@ func (s *Scheduler) States() map[int64]WorkerState {
 	states := make(map[int64]WorkerState, len(s.state))
 	for id, st := range s.state {
 		ws := WorkerState{
+			Uploading:         st.uploading,
+			Reading:           st.reading,
 			FloodedUntil:      st.floodUntil,
 			FloodWaits:        st.floodWaits,
 			PremiumFloodWaits: st.premiumFloodWaits,
