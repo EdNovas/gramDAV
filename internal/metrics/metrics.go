@@ -25,7 +25,9 @@ type Sources struct {
 	Workers  *worker.Manager
 	Schedule *schedule.Scheduler
 	Content  *content.Store
-	Log      *slog.Logger
+	// Reads is fed by content.Options.OnBlockRead.
+	Reads *Reads
+	Log   *slog.Logger
 }
 
 // Handler serves the metrics.
@@ -54,7 +56,7 @@ func (src Sources) collect(ctx context.Context) ([]*family, error) {
 		}
 		all = append(all, fs...)
 	}
-	return all, nil
+	return append(all, src.Reads.families()...), nil
 }
 
 // workers are the metrics of each Worker.

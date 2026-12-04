@@ -161,6 +161,7 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		pool.Close()
 		return nil, err
 	}
+	reads := metrics.NewReads()
 	contents, err := content.New(ctx, content.Options{
 		Tree:               files,
 		Pool:               pool,
@@ -175,6 +176,7 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		ReadAhead:          cfg.Read.ReadAhead,
 		ResendAfter:        time.Duration(cfg.Read.ResendAfter),
 		MultiWorkerReads:   cfg.Read.MultiWorker,
+		OnBlockRead:        reads.Observe,
 		Now:                opts.Now,
 		Log:                log,
 	})
@@ -216,7 +218,7 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 	mux := http.NewServeMux()
 	mux.Handle("/dav/", dav)
 	mux.Handle("/metrics", metrics.Handler(metrics.Sources{
-		Pool: pool, Config: cfg, Workers: workers, Schedule: sched, Content: contents, Log: log,
+		Pool: pool, Config: cfg, Workers: workers, Schedule: sched, Content: contents, Reads: reads, Log: log,
 	}))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)

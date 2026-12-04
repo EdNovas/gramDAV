@@ -3,6 +3,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"regexp"
 	"slices"
@@ -339,5 +340,90 @@ func TestMetricsReportUploadsInProgressTheSlicesEachWorkerUploadsAndWhatTheSpool
 		plain, _ := m.value("gramdav_uploads_in_progress", "kind", "plain")
 		spool, _ := m.value("gramdav_spool_bytes")
 		return chunked == 0 && plain == 0 && spool == 0 && m.sumOver(t, "gramdav_worker_uploading_slices", "w1", "w2") == 0
+	})
+}
+
+func TestMetricsReportTheLatencyOfEveryBlockReadAndTheRequestsSentAgain(t *testing.T) {
+	const resendAfter = 500 * time.Millisecond
+	s, alice, _ := startWithStorage(t, withRead(func(r *config.Read) { r.ResendAfter = config.Duration(resendAfter) }))
+	data := randomBytes(15, 4<<20+3)
+	putFile(t, s, alice, "film.mkv", data)
+	// One slice, so one block per started MiB of what Telegram stores.
+	blocks := float64((int(storedBytes(s)) + 1<<20 - 1) >> 20)
+	m := scrape(t, s)
+	expectMetric(t, m, 0, "gramdav_read_block_seconds_count")
+	expectMetric(t, m, 0, "gramdav_read_block_resends_total")
+
+	// The first block request takes 5 seconds: it is sent again after
+	// half a second, and the second request answers at once.
+	var calls atomic.Int64
+	s.Telegram.Intercept(func(ctx context.Context, c fake.Call) error {
+		if c.Method == fake.MethodGetFile && calls.Add(1) == 1 {
+			return latency(5 * time.Second)(ctx)
+		}
+		return nil
+	})
+	if body, _ := timedGet(t, s, alice, davPath("alice", "film.mkv")); !bytes.Equal(body, data) {
+		t.Fatalf("GET film.mkv: %d bytes that differ from those written", len(body))
+	}
+
+	m = scrape(t, s)
+	expectMetric(t, m, blocks, "gramdav_read_block_seconds_count")
+	expectMetric(t, m, blocks, "gramdav_read_block_seconds_bucket", "le", "+Inf")
+	expectMetric(t, m, 1, "gramdav_read_block_resends_total")
+	expectMetric(t, m, 0, "gramdav_read_block_switches_total")
+	expectMetric(t, m, 0, "gramdav_read_block_failures_total")
+	// The slow block took the resend threshold and a little more; the
+	// others far less.
+	expectMetric(t, m, blocks-1, "gramdav_read_block_seconds_bucket", "le", "0.5")
+	expectMetric(t, m, blocks, "gramdav_read_block_seconds_bucket", "le", "1")
+	if sum, _ := m.value("gramdav_read_block_seconds_sum"); sum < resendAfter.Seconds() || sum > 5 {
+		t.Errorf("the blocks took %v s together, say the metrics; want a little over %v", sum, resendAfter)
+	}
+}
+
+func TestMetricsReportTheReadStreamsEachWorkerServes(t *testing.T) {
+	s, alice, _ := startWithStorage(t)
+	data := randomBytes(16, 2<<20)
+	putFile(t, s, alice, "film.mkv", data)
+	var held atomic.Bool
+	held.Store(true)
+	release := make(chan struct{})
+	letGo := sync.OnceFunc(func() { held.Store(false); close(release) })
+	t.Cleanup(letGo)
+	s.Telegram.Intercept(func(ctx context.Context, c fake.Call) error {
+		if c.Method == fake.MethodGetFile && held.Load() {
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	})
+
+	done := make(chan []byte, 1)
+	go func() {
+		req, _ := http.NewRequest("GET", s.URL+davPath("alice", "film.mkv"), nil)
+		req.SetBasicAuth(alice.Name, alice.Password)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			done <- nil
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		done <- body
+	}()
+	eventually(t, "/metrics reports one read stream", func() bool {
+		return scrape(t, s).sumOver(t, "gramdav_worker_read_streams", "w1", "w2") == 1
+	})
+
+	letGo()
+	if body := <-done; !bytes.Equal(body, data) {
+		t.Fatalf("GET film.mkv: %d bytes that differ from those written", len(body))
+	}
+	eventually(t, "/metrics reports no read stream", func() bool {
+		return scrape(t, s).sumOver(t, "gramdav_worker_read_streams", "w1", "w2") == 0
 	})
 }
