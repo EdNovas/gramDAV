@@ -218,9 +218,8 @@ func TestGetOfAFileWhoseSliceIsGoneFails(t *testing.T) {
 
 	resp := s.Do(t, "GET", davPath("alice", "a.bin"), &alice, nil, "")
 
-	if resp.Status < 500 {
-		t.Errorf("GET of a file whose slice is gone: status %d, want a server error", resp.Status)
-	}
+	// The file is damaged now (ticket 09).
+	expectStatus(t, resp, http.StatusGone, "GET of a file whose slice is gone")
 }
 
 func TestOverwrittenAndDeletedContentKeepsItsSlicesInTheChannel(t *testing.T) {

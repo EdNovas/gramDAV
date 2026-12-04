@@ -42,6 +42,9 @@ type Location struct {
 	// ChannelID is the storage channel's database ID (channel.Channel.ID).
 	ChannelID int64
 	MessageID int
+	// Lost is set (by Layout) when the message was found gone from its
+	// channel; see package integrity. Writing ignores it.
+	Lost bool
 }
 
 // Messages returns every location of every slice of l.
@@ -211,7 +214,8 @@ func (s *Store) Layout(ctx context.Context, n Node) (Layout, error) {
 		return Layout{}, nil
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT c.format, c.size, c.sha1, s.seq, s.file_offset, s.size, l.channel_id, l.message_id
+		SELECT c.format, c.size, c.sha1, s.seq, s.file_offset, s.size, l.channel_id, l.message_id,
+		       l.lost_at IS NOT NULL
 		FROM contents c
 		JOIN slices s ON s.content_id = c.id
 		JOIN slice_locations l ON l.content_id = s.content_id AND l.seq = s.seq
@@ -228,7 +232,8 @@ func (s *Store) Layout(ctx context.Context, n Node) (Layout, error) {
 			sl  Slice
 			loc Location
 		)
-		if err := rows.Scan(&l.Format, &l.Size, &l.SHA1, &seq, &sl.Offset, &sl.Size, &loc.ChannelID, &loc.MessageID); err != nil {
+		if err := rows.Scan(&l.Format, &l.Size, &l.SHA1, &seq, &sl.Offset, &sl.Size, &loc.ChannelID, &loc.MessageID,
+			&loc.Lost); err != nil {
 			return Layout{}, fmt.Errorf("load layout: %w", err)
 		}
 		if seq == len(l.Slices) {

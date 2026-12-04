@@ -115,3 +115,28 @@ func TestCheckFindsAGoneSliceMessageAndDamagedListsItsFile(t *testing.T) {
 		"/media/film.mkv": {"SIZE": fmt.Sprint(3*testSliceSize - 5), "SLICES": "3", "LOST": "2"},
 	})
 }
+
+func TestReadingADamagedFileFailsAndOtherFilesStillRead(t *testing.T) {
+	s, alice, rc := startWithStorage(t, withSliceSize(testSliceSize))
+	film := putFile(t, s, alice, "film.mkv", randomBytes(1, 3*testSliceSize))
+	other := randomBytes(2, 2*testSliceSize)
+	putFile(t, s, alice, "other.bin", other)
+	s.Telegram.DeleteMessage(film[2].channel, film[2].id)
+	if _, err := s.CLI(t, "check"); err != nil {
+		t.Fatalf("gramdav check: %v", err)
+	}
+
+	// Even a range in a slice that is still there: the file is damaged.
+	for _, h := range []map[string]string{nil, {"Range": "bytes=0-99"}} {
+		resp := s.Do(t, "GET", davPath("alice", "film.mkv"), &alice, h, "")
+		// rclone retries 5xx answers; a damaged file stays damaged, so it
+		// gets an error rclone does not retry.
+		expectStatus(t, resp, http.StatusGone, fmt.Sprintf("GET of the damaged file with header %v", h))
+	}
+	if _, err := rc.Run("cat", "alice:film.mkv"); err == nil {
+		t.Error("rclone cat of the damaged file succeeded")
+	}
+	if got := s.Do(t, "GET", davPath("alice", "other.bin"), &alice, nil, ""); got.Status != http.StatusOK || got.Body != string(other) {
+		t.Errorf("GET of an intact file: status %d, %d bytes; want 200 and its %d bytes", got.Status, len(got.Body), len(other))
+	}
+}

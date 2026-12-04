@@ -29,11 +29,15 @@ type File struct {
 	docs map[tree.Location]telegram.Document
 }
 
-// Open opens the file n for reading.
+// Open opens the file n for reading. A damaged file (one with a lost slice)
+// cannot be opened: Open fails with ErrSliceLost.
 func (s *Store) Open(ctx context.Context, n tree.Node) (*File, error) {
 	l, err := s.o.Tree.Layout(ctx, n)
 	if err != nil {
 		return nil, err
+	}
+	if lost := l.LostSlices(); len(lost) > 0 {
+		return nil, fmt.Errorf("the file is damaged: slice %d of %d: %w", lost[0]+1, len(l.Slices), ErrSliceLost)
 	}
 	f := &File{s: s, layout: l, readers: map[int64]*worker.Worker{}, docs: map[tree.Location]telegram.Document{}}
 	if len(l.Slices) == 0 {

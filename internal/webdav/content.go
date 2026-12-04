@@ -199,6 +199,11 @@ func (h *Handler) failContent(q *request, err error) bool {
 		http.Error(q.w, err.Error(), http.StatusRequestEntityTooLarge)
 	case errors.Is(err, content.ErrChecksumMismatch):
 		http.Error(q.w, err.Error(), http.StatusBadRequest)
+	case errors.Is(err, content.ErrSliceLost):
+		// A damaged file stays damaged: 410, which rclone does not retry,
+		// unlike 5xx.
+		h.Log.Warn("read of a damaged file refused", "path", q.r.URL.EscapedPath(), "err", err)
+		http.Error(q.w, err.Error()+"; `gramdav damaged` lists damaged files", http.StatusGone)
 	case errors.As(err, &be):
 		http.Error(q.w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, content.ErrTimeout), errors.Is(err, content.ErrNoWorker):
