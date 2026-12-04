@@ -67,8 +67,8 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 
 	// The upload runs on its own goroutine with a context that outlives
 	// the request, fed through a pipe from this one, which alone reads the
-	// body. When this goroutine gives up, it closes abandoned; the upload
-	// then deletes what it posted instead of handing it over.
+	// body. When this goroutine gives up, it calls abandon; the upload then
+	// deletes what it posted instead of handing it over.
 	type result struct {
 		layout tree.Layout
 		err    error
@@ -76,6 +76,11 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 	pr, pw := io.Pipe()
 	results := make(chan result)
 	abandoned := make(chan struct{})
+	var why string // written before abandoned is closed
+	abandon := func(reason string) {
+		why = reason
+		close(abandoned)
+	}
 	s.wg.Go(func() {
 		l, err := s.upload(s.bg, ch, pr, o.Size)
 		pr.CloseWithError(err)
@@ -83,7 +88,7 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 		case results <- result{l, err}:
 		case <-abandoned:
 			if err == nil {
-				s.deleteMessages(ch, l, "the client stopped waiting for it")
+				s.deleteMessages(ch, l, why)
 			}
 		}
 	})
@@ -94,7 +99,7 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 		var be *BodyError
 		if errors.Is(err, ErrTooLarge) || errors.As(err, &be) {
 			pw.CloseWithError(err)
-			close(abandoned)
+			abandon(err.Error())
 			return false, err
 		}
 		// The upload failed and closed the pipe; it has the reason.
@@ -103,7 +108,7 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 	pw.Close()
 	sum := h.Sum(nil)
 	if o.SHA1 != nil && !bytes.Equal(o.SHA1, sum) {
-		close(abandoned)
+		abandon(ErrChecksumMismatch.Error())
 		return false, ErrChecksumMismatch
 	}
 
@@ -113,10 +118,10 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 	select {
 	case res = <-results:
 	case <-timer.C:
-		close(abandoned)
+		abandon("Telegram confirmed it after the client was told to retry")
 		return false, ErrTimeout
 	case <-ctx.Done():
-		close(abandoned)
+		abandon("the client went away")
 		return false, ctx.Err()
 	}
 	if res.err != nil {
@@ -124,14 +129,14 @@ func (s *Store) Put(ctx context.Context, p tree.Path, mtime time.Time, body io.R
 	}
 	l := res.layout
 	if l.Size != n {
-		s.deleteMessages(ch, l, "it does not match the request body")
+		s.wg.Go(func() { s.deleteMessages(ch, l, "it does not match the request body") })
 		return false, fmt.Errorf("uploaded %d bytes of a %d-byte body", l.Size, n)
 	}
 	l.Format, l.SHA1 = tree.FormatPlain, sum
 	// Commit even if the client has just gone: the content is complete.
 	created, err = s.o.Tree.PutFile(context.WithoutCancel(ctx), p, mtime, l)
 	if err != nil {
-		s.deleteMessages(ch, l, "storing the file failed")
+		s.wg.Go(func() { s.deleteMessages(ch, l, "storing the file failed: "+err.Error()) })
 		return false, err
 	}
 	return created, nil

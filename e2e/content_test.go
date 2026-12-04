@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -217,6 +218,67 @@ func TestNewFilesGoToTheLeastUsedChannelThatIsNotFull(t *testing.T) {
 	if exists(t, s, alice, "small4") {
 		t.Error("the refused PUT created small4")
 	}
+}
+
+// putStream PUTs body to path without telling its length, as a chunked
+// request body.
+func putStream(t *testing.T, s *gramdavtest.Server, cred gramdavtest.Credential, path string, body []byte) int {
+	t.Helper()
+	req, err := http.NewRequest("PUT", s.URL+path, io.MultiReader(bytes.NewReader(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.SetBasicAuth(cred.Name, cred.Password)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("PUT %s: %v", path, err)
+	}
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+func TestPutLargerThanMaxPutSizeGets413AndLeavesNothing(t *testing.T) {
+	s, alice, _ := startWithStorage(t, withSliceSize(300<<10), gramdavtest.WithConfig(func(c *config.Config) {
+		c.WebDAV.MaxPutSize = 1 << 20
+	}))
+	exact := randomBytes(1, 1<<20)
+
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "declared"), &alice, nil, string(randomBytes(2, 1<<20+1))),
+		http.StatusRequestEntityTooLarge, "PUT of max_put_size + 1 bytes")
+	if got := putStream(t, s, alice, davPath("alice", "streamed"), randomBytes(3, 1<<20+1)); got != http.StatusRequestEntityTooLarge {
+		t.Errorf("PUT of max_put_size + 1 bytes of unknown length: status %d, want 413", got)
+	}
+	if got := putStream(t, s, alice, davPath("alice", "exact"), exact); got != http.StatusCreated {
+		t.Errorf("PUT of max_put_size bytes of unknown length: status %d, want 201", got)
+	}
+
+	if exists(t, s, alice, "declared") || exists(t, s, alice, "streamed") {
+		t.Error("a refused PUT created its file")
+	}
+	if got := s.Do(t, "GET", davPath("alice", "exact"), &alice, nil, ""); got.Body != string(exact) {
+		t.Errorf("GET exact returned %d bytes that differ from the %d written", len(got.Body), len(exact))
+	}
+	// The streamed upload had sent slices before it turned out too large.
+	eventually(t, "only the slices of exact are left", func() bool { return messageCount(s) == 4 })
+}
+
+func TestPutWithWrongChecksumGets400AndKeepsTheOldFile(t *testing.T) {
+	s, alice, _ := startWithStorage(t)
+	path := davPath("alice", "a.bin")
+	expectStatus(t, s.Do(t, "PUT", path, &alice, nil, "old content"), http.StatusCreated, "PUT old content")
+	data := randomBytes(4, 50<<10)
+	right := fmt.Sprintf("SHA1:%x", sha1.Sum(data))
+	wrong := fmt.Sprintf("SHA1:%x", sha1.Sum([]byte("something else")))
+
+	resp := s.Do(t, "PUT", path, &alice, map[string]string{"OC-Checksum": wrong}, string(data))
+
+	expectStatus(t, resp, http.StatusBadRequest, "PUT with a wrong OC-Checksum")
+	if got := s.Do(t, "GET", path, &alice, nil, ""); got.Body != "old content" {
+		t.Errorf("after the refused PUT, GET returns %d bytes, want the old content", len(got.Body))
+	}
+	eventually(t, "the refused content's slice is deleted", func() bool { return messageCount(s) == 1 })
+	expectStatus(t, s.Do(t, "PUT", path, &alice, map[string]string{"OC-Checksum": right}, string(data)),
+		http.StatusNoContent, "PUT with the right OC-Checksum")
 }
 
 func TestReadSurvivesFileReferencesExpiringMidway(t *testing.T) {

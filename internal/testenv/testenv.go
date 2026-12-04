@@ -107,7 +107,7 @@ func NewRclone(t testing.TB) *Rclone {
 // the way the deployment docs tell admins to configure it.
 func (r *Rclone) AddWebDAVRemote(t testing.TB, name, endpoint, user, password string) {
 	t.Helper()
-	obscured, err := r.Run("obscure", password)
+	obscured, err := r.Run("obscure", "--", password) // passwords may start with "-"
 	if err != nil {
 		t.Fatalf("rclone obscure: %v", err)
 	}
