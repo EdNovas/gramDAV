@@ -53,9 +53,9 @@ type Server struct {
 	statements statementCounter
 	logger     *slog.Logger
 	phones     map[string]string
-	// app is what the server is opened with; stop shuts it down.
+	// app is what the server opens with; stop stops the running server.
 	app  app.Options
-	stop func()
+	stop func(testing.TB)
 }
 
 // Credential is an access credential with its password.
@@ -172,13 +172,48 @@ func Start(t testing.TB, opts ...Option) *Server {
 		Now:           s.Clock.Now,
 		PurgeInterval: o.purgeInterval,
 	}
-	s.stop = func() {}
-	t.Cleanup(func() { s.stop() })
+	t.Cleanup(func() {
+		if s.stop != nil {
+			s.stop(t)
+		}
+	})
 	s.serve(t, "127.0.0.1:0")
 	return s
 }
 
-// serve opens the server and serves it on addr until s.stop is called.
+// Reopen starts a second server with this server's config, master key and
+// fake Telegram, but on the database at databaseURL, which must already hold
+// gramDAV's metadata (a restored backup, for example). It does not run init.
+func (s *Server) Reopen(t testing.TB, databaseURL string) *Server {
+	t.Helper()
+	cfg := s.Config
+	cfg.Database.URL = databaseURL
+	r := &Server{
+		ConfigPath: filepath.Join(t.TempDir(), "gramdav.toml"),
+		Telegram:   s.Telegram,
+		Clock:      s.Clock,
+		logger:     s.logger,
+		phones:     s.phones,
+		app:        s.app,
+	}
+	if err := config.Write(r.ConfigPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := config.Load(r.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Config = loaded
+	t.Cleanup(func() {
+		if r.stop != nil {
+			r.stop(t)
+		}
+	})
+	r.serve(t, "127.0.0.1:0")
+	return r
+}
+
+// serve opens the server with s.Config and serves it on addr.
 func (s *Server) serve(t testing.TB, addr string) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -196,8 +231,8 @@ func (s *Server) serve(t testing.TB, addr string) {
 	s.URL = "http://" + ln.Addr().String()
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ctx, ln) }()
-	s.stop = func() {
-		s.stop = func() {}
+	s.stop = func(t testing.TB) {
+		s.stop = nil
 		cancel()
 		if err := <-done; err != nil {
 			t.Errorf("gramdav serve: %v", err)
@@ -206,12 +241,24 @@ func (s *Server) serve(t testing.TB, addr string) {
 	}
 }
 
-// Restart shuts the server down and starts it again at the same URL, with
-// the same database, config, fake Telegram and clock, as when `gramdav
-// serve` is restarted.
-func (s *Server) Restart(t testing.TB) {
+// Restart stops the server and starts it again on the same address, with
+// the same database, master key and fake Telegram, as an admin restarting
+// `gramdav serve` would. changes are applied to the config file first.
+func (s *Server) Restart(t testing.TB, changes ...func(*config.Config)) {
 	t.Helper()
-	s.stop()
+	s.stop(t)
+	cfg := s.Config
+	for _, f := range changes {
+		f(&cfg)
+	}
+	if err := config.Write(s.ConfigPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := config.Load(s.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Config = loaded
 	s.serve(t, strings.TrimPrefix(s.URL, "http://"))
 }
 

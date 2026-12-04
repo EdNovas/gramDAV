@@ -27,3 +27,28 @@ Blocked by: 03
 
 - spec：元数据
 - ADR-0003
+
+## Comments
+
+**实现（分支 `worktree-agent-a27cce113d8426d58`）**
+
+- `gramdav backup`：运行 `pg_dump --format=custom --no-password`，输出先写到 `gramdav-<时间>.dump.partial-<随机数>`，同步到磁盘后改名为 `gramdav-YYYYMMDDTHHMMSSZ.dump`（备份开始的 UTC 时间），权限 0600。成功后删除早于保留期的备份，以及同样早于保留期的中断备份残留；目录里其他文件不动。失败时不删除任何旧备份，也不留下文件。数据库密码不放在 `pg_dump` 的命令行上（本机用户都能在进程列表里看到），而是放进 `PGPASSWORD`；URL 和 key=value 两种连接串都处理。
+- 配置 `[backup]`：`dir`（备份目录）、`interval`（默认 `6h`）、`retention`（默认 `14d`）、`pg_dump`（默认 `pg_dump`，可写绝对路径）。新增 `config.Duration`，写法如 `90m`、`6h`、`14d`、`1d12h`。
+- `serve`：后台每隔 `interval` 备份一次，从目录里最新一份备份的时间算起，所以重启既不会多备份也不会推迟备份；手动 `gramdav backup` 也会推后下一次。失败时记错误日志（`metadata backup failed`），一个间隔后再试，`serve` 照常运行。`/healthz` 增加一行 `backup: ...`：最近一次备份的时间和文件、下次时间，失败时是 `backup: FAILED at ...: 原因`，没配置目录时是 `backup: off ...`。健康接口仍返回 200。
+- 恢复步骤写在 `docs/restore.md`，包括 ADR-0003 的后果：最后一次备份之后写入的文件会丢失；恢复的备份早于保留期时，部分记录指向已清理的切片，恢复后运行 `gramdav check`（09）和 `gramdav damaged`。
+- 验收各项都有自动测试（`e2e/backup_test.go`、`internal/cli/backup_test.go`、`internal/config/config_test.go`），使用真实 `pg_dump`/`pg_restore`、真实 PostgreSQL、真实 rclone 和模拟 Telegram：rclone 写入多切片文件、空文件和多层目录后备份，用文档里的 `pg_restore` 命令恢复到空库，在恢复的库上启动第二个 gramDAV，`rclone check --download` 通过；超过保留期的备份和残留被删除，保留期内的和无关文件保留；`pg_dump` 不存在、执行失败时 `/healthz` 报告失败，WebDAV 继续可用；`serve` 启动时没有近期备份就立即备份，之后按间隔备份，有近期备份时等到间隔满。
+
+**与 issue / spec 的出入**
+
+- `[backup] dir` 没有默认值，不配置时 `serve` 不备份，在日志和 `/healthz` 里提示。spec 要求备份写到与数据库不同的物理盘，这个位置无法默认；做成必填会让现有配置和测试都无法加载。示例配置里填了这一项。
+- gramDAV 不创建备份目录：备份盘没挂载时应当失败，而不是写到系统盘。
+- 失败后一个完整间隔（默认 6 小时）后才重试，没有更短的重试间隔。
+- 本工单不改 Dockerfile（11 负责），要求记在给 11 的说明里：镜像要带主版本不低于数据库服务器的 `pg_dump` 和 `pg_restore`。
+- 测试可以用新的环境变量 `GRAMDAV_TEST_PG_BIN` 指定 `pg_dump`/`pg_restore` 所在目录；不设时从 PATH 找，找不到就跳过需要它们的测试。
+
+**无法在此验证**
+
+- Docker 镜像中的 `pg_dump` 版本（本机没有 Docker，11 处理）。
+- 以非超级用户角色恢复只手动验证过一次（数据库属主角色，`--no-owner`），自动测试以超级用户运行。
+- `pg_dump` 主版本低于服务器时的报错只依据 PostgreSQL 文档，本机只有 17。
+- 日志中的失败记录没有自动测试断言，只断言了 `/healthz`。

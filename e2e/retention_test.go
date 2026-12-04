@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"gramdav/internal/encryption"
 	"gramdav/internal/gramdavtest"
 	"gramdav/internal/telegram"
 	"gramdav/internal/telegram/fake"
@@ -233,10 +234,11 @@ func TestContentIsPurgedFromChannelsAndDatabaseOnlyAfterTheRetentionPeriod(t *te
 }
 
 func TestPurgeInterruptedByARestartLeavesNoRecordOfDeletedMessages(t *testing.T) {
-	// 150 slices: the purge deletes 100 messages, then the server stops
-	// while it deletes the other 50.
-	s, alice, _ := startWithStorage(t, withSliceSize(1000), gramdavtest.WithPurgeInterval(20*time.Millisecond))
-	expectStatus(t, s.Do(t, "PUT", davPath("alice", "a.bin"), &alice, nil, string(randomBytes(1, 150_000))), http.StatusCreated, "PUT a.bin")
+	// 150 slices of one encrypted segment each: the purge deletes 100
+	// messages, then the server stops while it deletes the other 50.
+	s, alice, _ := startWithStorage(t, withSliceSize(encryption.StoredSegmentSize), gramdavtest.WithPurgeInterval(20*time.Millisecond))
+	data := randomBytes(1, 150*encryption.SegmentSize)
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "a.bin"), &alice, nil, string(data)), http.StatusCreated, "PUT a.bin")
 	expectStatus(t, s.Do(t, "DELETE", davPath("alice", "a.bin"), &alice, nil, ""), http.StatusNoContent, "DELETE a.bin")
 	id := retainedAt(t, s, "/a.bin")["ID"]
 	var deletes atomic.Int64

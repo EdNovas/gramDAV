@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
+
+	"gramdav/internal/encryption"
 )
 
 // Config is the whole config file.
@@ -35,7 +37,33 @@ type Config struct {
 	// them for it.
 	Worker Worker `toml:"worker"`
 	// Workers overrides settings for single Workers, by Worker name.
-	Workers map[string]WorkerOverride `toml:"workers"`
+	Workers    map[string]WorkerOverride `toml:"workers"`
+	Encryption Encryption                `toml:"encryption"`
+	Backup     Backup                    `toml:"backup"`
+}
+
+// Encryption is the [encryption] section.
+type Encryption struct {
+	// Enabled makes new content encrypted (ADR-0006). Each file records
+	// whether it is, so turning this off leaves encrypted files readable.
+	Enabled bool `toml:"enabled"`
+}
+
+// Backup is the [backup] section: metadata backups with pg_dump (ADR-0003).
+type Backup struct {
+	// Dir is where backups go, on another physical disk than the database.
+	// Empty turns scheduled backups off. gramDAV never creates it, so that
+	// an unmounted backup disk is a failure rather than a silent write to
+	// the wrong disk.
+	Dir string `toml:"dir"`
+	// Interval is how often serve backs up.
+	Interval Duration `toml:"interval"`
+	// Retention is how long backups are kept; older ones are deleted after
+	// each successful backup.
+	Retention Duration `toml:"retention"`
+	// PgDump is the pg_dump program, a path or a name looked up in PATH.
+	// Its major version must not be older than the database server's.
+	PgDump string `toml:"pg_dump"`
 }
 
 // Telegram is the [telegram] section: the API credentials from
@@ -70,14 +98,11 @@ type Channels struct {
 // Retention is the [retention] section: what happens to content after its
 // file is deleted or overwritten.
 type Retention struct {
-	// Days is the retention period: how long such content stays in its
+	// Period is the retention period: how long such content stays in its
 	// storage channel, restorable with `gramdav restore`, before it is
 	// purged.
-	Days int `toml:"days"`
+	Period Duration `toml:"period"`
 }
-
-// Period is the retention period.
-func (r Retention) Period() time.Duration { return time.Duration(r.Days) * 24 * time.Hour }
 
 // SliceSize is the configured slice size of the named Worker.
 func (c Config) SliceSize(worker string) Size {
@@ -119,7 +144,14 @@ func Default() Config {
 		Channels: Channels{MaxMessages: 500_000},
 		Worker:   Worker{SliceSize: 1 << 30},
 		// Spec: deleted and overwritten content is kept for 7 days.
-		Retention: Retention{Days: 7},
+		Retention: Retention{Period: Duration(7 * 24 * time.Hour)},
+
+		Encryption: Encryption{Enabled: true},
+		Backup: Backup{
+			Interval:  Duration(6 * time.Hour),
+			Retention: Duration(14 * 24 * time.Hour),
+			PgDump:    "pg_dump",
+		},
 	}
 }
 
@@ -144,6 +176,9 @@ func Load(path string) (Config, error) {
 	}
 	if !filepath.IsAbs(cfg.MasterKeyFile) {
 		cfg.MasterKeyFile = filepath.Join(filepath.Dir(path), cfg.MasterKeyFile)
+	}
+	if cfg.Backup.Dir != "" && !filepath.IsAbs(cfg.Backup.Dir) {
+		cfg.Backup.Dir = filepath.Join(filepath.Dir(path), cfg.Backup.Dir)
 	}
 	return cfg, nil
 }
@@ -178,8 +213,8 @@ func (c Config) validate() error {
 	if c.Channels.MaxMessages <= 0 {
 		errs = append(errs, errors.New("channels.max_messages must be positive"))
 	}
-	if c.Retention.Days <= 0 {
-		errs = append(errs, errors.New("retention.days must be positive"))
+	if c.Retention.Period <= 0 {
+		errs = append(errs, errors.New("retention.period must be positive"))
 	}
 	if c.Telegram.APIID < 0 {
 		errs = append(errs, errors.New("telegram.api_id must not be negative"))
@@ -187,10 +222,40 @@ func (c Config) validate() error {
 	if c.Worker.SliceSize <= 0 {
 		errs = append(errs, errors.New("worker.slice_size must be positive"))
 	}
+	if c.Backup.Interval <= 0 {
+		errs = append(errs, errors.New("backup.interval must be positive"))
+	}
+	if c.Backup.Retention <= 0 {
+		errs = append(errs, errors.New("backup.retention must be positive"))
+	}
+	if c.Backup.PgDump == "" {
+		errs = append(errs, errors.New("backup.pg_dump must not be empty"))
+	}
 	for name, o := range c.Workers {
 		if o.SliceSize < 0 {
 			errs = append(errs, fmt.Errorf("workers.%s.slice_size must not be negative", name))
 		}
 	}
+	errs = append(errs, c.checkEncryptedSlices()...)
 	return errors.Join(errs...)
+}
+
+// checkEncryptedSlices reports slice sizes too small for one encrypted
+// segment, when encryption is on.
+func (c Config) checkEncryptedSlices() []error {
+	if !c.Encryption.Enabled {
+		return nil
+	}
+	var errs []error
+	tooSmall := func(key string, s Size) {
+		if s > 0 && s < encryption.StoredSegmentSize {
+			errs = append(errs, fmt.Errorf("%s must be at least %d bytes with encryption on: an encrypted slice holds whole %d-byte segments",
+				key, encryption.StoredSegmentSize, encryption.StoredSegmentSize))
+		}
+	}
+	tooSmall("worker.slice_size", c.Worker.SliceSize)
+	for name, o := range c.Workers {
+		tooSmall("workers."+name+".slice_size", o.SliceSize)
+	}
+	return errs
 }

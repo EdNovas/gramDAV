@@ -53,6 +53,8 @@ Commands:
                                put content back at the path it was deleted from,
                                or at PATH; refuses to replace a file unless
                                -overwrite is given
+  backup                       back the database up with pg_dump into [backup] dir,
+                               then delete backups older than [backup] retention
 
 Every command takes -config PATH (default $GRAMDAV_CONFIG, else ` + DefaultConfigPath + `).
 `
@@ -112,6 +114,8 @@ func (e Env) Run(ctx context.Context, args []string) error {
 		return c.channel(ctx, rest)
 	case "restore":
 		return c.restore(ctx, rest)
+	case "backup":
+		return c.backup(ctx, rest)
 	case "help":
 		fmt.Fprint(stdout, usage)
 		return nil

@@ -236,6 +236,24 @@ func TestDeletedMessagesHaveNoDocument(t *testing.T) {
 	}
 }
 
+func TestACorruptedByteIsWhatReadersGetFromThenOn(t *testing.T) {
+	tg := fake.New()
+	s := newStorage(t, tg)
+	data := randomBytes(t, 2<<20+5)
+	msg := upload(t, s.alice, s.aliceCh, data)
+
+	tg.CorruptByte(s.aliceCh.ID, msg.ID, 1<<20+3)
+
+	want := bytes.Clone(data)
+	want[1<<20+3] ^= 0xff
+	if got := readAll(t, s.alice, *msg.Document); !bytes.Equal(got, want) {
+		t.Error("after corrupting one byte, the document does not read as the original with that byte changed")
+	}
+	if got := tg.Messages(s.aliceCh.ID)[0].Data; !bytes.Equal(got, want) {
+		t.Error("Messages does not show the corrupted byte")
+	}
+}
+
 func TestUploadsStayWithinTheAccountsPartLimit(t *testing.T) {
 	ctx := context.Background()
 	tg := fake.New()

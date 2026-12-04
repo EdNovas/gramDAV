@@ -15,6 +15,12 @@
 // telegram.MaxGetFileLimit and crops them. Any Worker can read any slice: it
 // fetches the message with its own channel access hash, and fetches it again
 // when the file reference has expired.
+//
+// Encryption: with Options.Encrypt, new content is encrypted with a new file
+// key (package encryption, tree.FormatEncrypted): uploading encrypts each
+// slice as it goes up, and reading decrypts only the segments a range
+// touches. Every content records its format, so reading follows the format
+// the content was written in, whatever Options.Encrypt says now.
 package content
 
 import (
@@ -28,6 +34,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"gramdav/internal/channel"
+	"gramdav/internal/masterkey"
 	"gramdav/internal/tree"
 	"gramdav/internal/worker"
 )
@@ -47,7 +54,11 @@ type Options struct {
 	// before it answers 503; default DefaultWait. rclone gives up on a
 	// request after 5 minutes without response headers.
 	Wait time.Duration
-	Log  *slog.Logger
+	// Key is the master key, which seals file keys.
+	Key masterkey.Key
+	// Encrypt makes new content encrypted (config encryption.enabled).
+	Encrypt bool
+	Log     *slog.Logger
 }
 
 // Store reads and writes file content.

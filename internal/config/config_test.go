@@ -30,6 +30,9 @@ func TestExampleConfigLoads(t *testing.T) {
 	if got := cfg.SliceSize("premium-worker"); got != 3000<<20 {
 		t.Errorf("premium-worker slice size = %v, want 3000 MiB", got)
 	}
+	if cfg.Backup.Dir == "" || cfg.Backup.Retention != config.Duration(14*24*time.Hour) {
+		t.Errorf("backup = %+v, want the example's directory and 14-day retention", cfg.Backup)
+	}
 }
 
 func TestSliceSizeDefaultsToOneGiBAndCanBeSetPerWorker(t *testing.T) {
@@ -77,25 +80,91 @@ func TestRetentionPeriodDefaultsToSevenDaysAndCanBeSet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cfg.Retention.Period(); got != 7*24*time.Hour {
+	if got := time.Duration(cfg.Retention.Period); got != 7*24*time.Hour {
 		t.Errorf("retention period without config = %v, want 7 days", got)
 	}
-	cfg, err = load(t, base+"[webdav]\nquota = \"1 TiB\"\n[retention]\ndays = 30\n")
+	cfg, err = load(t, base+"[webdav]\nquota = \"1 TiB\"\n[retention]\nperiod = \"30d\"\n")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cfg.Retention.Period(); got != 30*24*time.Hour {
-		t.Errorf("retention period with days = 30 is %v, want 30 days", got)
+	if got := time.Duration(cfg.Retention.Period); got != 30*24*time.Hour {
+		t.Errorf("retention period 30d is %v, want 30 days", got)
 	}
-	if _, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n[retention]\ndays = 0\n"); err == nil {
-		t.Error("retention days = 0 was accepted")
+	for _, bad := range []string{`"0s"`, `"-1d"`, `"a week"`} {
+		if _, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n[retention]\nperiod = "+bad+"\n"); err == nil {
+			t.Errorf("retention period = %s was accepted", bad)
+		}
 	}
 	example, err := config.Load("../../gramdav.example.toml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if example.Retention.Days != 7 {
-		t.Errorf("the example config sets retention days = %d, want the default 7", example.Retention.Days)
+	if got := time.Duration(example.Retention.Period); got != 7*24*time.Hour {
+		t.Errorf("the example config sets a retention period of %v, want the default 7 days", got)
+	}
+}
+
+func TestEncryptionIsOnUnlessTurnedOff(t *testing.T) {
+	cfg, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Encryption.Enabled {
+		t.Error("encryption is off without config")
+	}
+	cfg, err = load(t, base+"[webdav]\nquota = \"1 TiB\"\n[encryption]\nenabled = false\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Encryption.Enabled {
+		t.Error("encryption.enabled = false left encryption on")
+	}
+}
+
+func TestEncryptedSlicesMustHoldAtLeastOneSegment(t *testing.T) {
+	// One 64 KiB segment is stored as 65552 bytes.
+	for _, tc := range []struct {
+		config string
+		ok     bool
+	}{
+		{"[worker]\nslice_size = 65552\n", true},
+		{"[worker]\nslice_size = 65551\n", false},
+		{"[workers.bob]\nslice_size = 65551\n", false},
+		{"[encryption]\nenabled = false\n[worker]\nslice_size = 65551\n", true},
+	} {
+		_, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n"+tc.config)
+		if (err == nil) != tc.ok {
+			t.Errorf("config %q: err = %v, want ok = %v", tc.config, err, tc.ok)
+		}
+	}
+}
+
+func TestBackupsDefaultToEverySixHoursKeptFourteenDays(t *testing.T) {
+	cfg, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := cfg.Backup
+	if time.Duration(b.Interval) != 6*time.Hour || time.Duration(b.Retention) != 14*24*time.Hour || b.PgDump != "pg_dump" || b.Dir != "" {
+		t.Errorf("backup defaults %+v; want every 6h, kept 14 days, pg_dump from PATH, no directory", b)
+	}
+
+	cfg, err = load(t, base+"[webdav]\nquota = \"1 TiB\"\n[backup]\ndir = \"backups\"\ninterval = \"90m\"\nretention = \"1d12h\"\npg_dump = \"/usr/lib/postgresql/17/bin/pg_dump\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = cfg.Backup
+	if time.Duration(b.Interval) != 90*time.Minute || time.Duration(b.Retention) != 36*time.Hour || b.PgDump != "/usr/lib/postgresql/17/bin/pg_dump" {
+		t.Errorf("backup %+v; want every 90m, kept 36h, the given pg_dump", b)
+	}
+	if !filepath.IsAbs(b.Dir) || filepath.Base(b.Dir) != "backups" {
+		t.Errorf("backup dir = %q, want an absolute path resolved against the config directory", b.Dir)
+	}
+
+	for _, bad := range []string{`interval = "0s"`, `retention = "-1d"`, `retention = "two weeks"`, `interval = "6"`, `pg_dump = ""`} {
+		if _, err := load(t, base+"[webdav]\nquota = \"1 TiB\"\n[backup]\n"+bad+"\n"); err == nil {
+			t.Errorf("[backup] %s was accepted", bad)
+		}
 	}
 }
 
