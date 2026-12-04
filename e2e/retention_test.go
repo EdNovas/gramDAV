@@ -1,16 +1,20 @@
 package e2e
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"gramdav/internal/gramdavtest"
+	"gramdav/internal/telegram"
+	"gramdav/internal/telegram/fake"
 )
 
 // retained returns the rows of `gramdav restore list` (with args), keyed by
@@ -203,5 +207,42 @@ func TestContentIsPurgedFromChannelsAndDatabaseOnlyAfterTheRetentionPeriod(t *te
 	}
 	if got := s.Do(t, "GET", path, &alice, nil, ""); got.Body != current {
 		t.Errorf("after the purge GET a.bin returns %d bytes that differ from its current content", len(got.Body))
+	}
+}
+
+func TestPurgeWaitsOutFloodWaitsWhileReadsAndWritesGoOn(t *testing.T) {
+	s, alice, _ := startWithStorage(t, gramdavtest.WithPurgeInterval(20*time.Millisecond))
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "old.bin"), &alice, nil, "old"), http.StatusCreated, "PUT old.bin")
+	expectStatus(t, s.Do(t, "DELETE", davPath("alice", "old.bin"), &alice, nil, ""), http.StatusNoContent, "DELETE old.bin")
+	const wait = 2 * time.Second
+	var deletes atomic.Int64
+	flooded := make(chan time.Time, 1)
+	s.Telegram.Intercept(func(_ context.Context, c fake.Call) error {
+		if c.Method == fake.MethodDeleteMessages && deletes.Add(1) == 1 {
+			flooded <- time.Now()
+			return &telegram.FloodWaitError{Duration: wait}
+		}
+		return nil
+	})
+
+	s.Clock.Advance(retention + time.Minute)
+	floodedAt := <-flooded
+
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "new.bin"), &alice, nil, "new"), http.StatusCreated, "PUT during the flood wait")
+	if got := s.Do(t, "GET", davPath("alice", "new.bin"), &alice, nil, ""); got.Body != "new" {
+		t.Errorf("GET during the flood wait returned %q, want %q", got.Body, "new")
+	}
+	if waited := time.Since(floodedAt); waited >= wait {
+		t.Errorf("PUT and GET took until %v into the purge's flood wait of %v", waited, wait)
+	}
+	if n := messageCount(s); n != 2 {
+		t.Errorf("during the flood wait the channels hold %d messages, want old.bin's still and new.bin's", n)
+	}
+	eventually(t, "the purge deletes old.bin's message after the wait", func() bool { return messageCount(s) == 1 })
+	if since := time.Since(floodedAt); since < wait {
+		t.Errorf("the purge tried again %v after the flood wait, before the %v Telegram asked for", since, wait)
+	}
+	if n := deletes.Load(); n != 2 {
+		t.Errorf("the purge sent %d deletions, want the flooded one and one more", n)
 	}
 }
