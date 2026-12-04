@@ -354,3 +354,37 @@ func TestAnUploadDuringWhichAWorkerIsLostSucceedsWithTheOtherWorker(t *testing.T
 		t.Errorf("Worker %s, whose session was revoked, has status %q, want disabled", name, row["STATUS"])
 	}
 }
+
+func TestAWorkerFloodWaitedByAnUploadGetsNoTaskFromThePurgeOrTheIntegrityCheck(t *testing.T) {
+	s, alice, _ := startWithStorage(t, gramdavtest.WithPurgeInterval(20*time.Millisecond),
+		gramdavtest.WithConfig(func(c *config.Config) { c.Integrity.Interval = config.Duration(300 * time.Millisecond) }))
+	putFile(t, s, alice, "old.bin", randomBytes(1, 1000))
+	kept := putFile(t, s, alice, "kept.bin", randomBytes(2, 1000))
+	var (
+		floodNext atomic.Bool
+		flooded   atomic.Value // phone
+	)
+	calls := logCalls(s, func(c fake.Call) error {
+		if isUpload(c) && floodNext.CompareAndSwap(true, false) {
+			flooded.Store(c.Phone)
+			return &telegram.FloodWaitError{Duration: 10 * time.Minute}
+		}
+		return nil
+	})
+	floodNext.Store(true)
+	expectStatus(t, s.Do(t, "PUT", davPath("alice", "new.bin"), &alice, nil, "new"), http.StatusServiceUnavailable,
+		"PUT whose Worker is told to wait 10 minutes")
+	at := time.Now()
+
+	// The purge deletes old.bin's message, and the periodic check finds
+	// kept.bin's gone.
+	expectStatus(t, s.Do(t, "DELETE", davPath("alice", "old.bin"), &alice, nil, ""), http.StatusNoContent, "DELETE old.bin")
+	s.Clock.Advance(retention + time.Minute)
+	s.Telegram.DeleteMessage(kept[0].channel, kept[0].id)
+
+	eventually(t, "the purge deletes old.bin's message", func() bool { return messageCount(s) == 0 })
+	eventually(t, "a periodic check finds kept.bin damaged", func() bool { return len(damagedRows(t, s)) == 1 })
+	for _, c := range calls.by(flooded.Load().(string), at) {
+		t.Errorf("the flood-waited Worker was asked to %s %v into its 10-minute wait", c.method, c.at.Sub(at).Round(time.Millisecond))
+	}
+}

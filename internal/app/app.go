@@ -194,11 +194,11 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		purgeEvery = DefaultPurgeInterval
 	}
 	purger := retention.New(retention.Options{
-		Tree: files, Pool: pool, Workers: workers.Workers, Period: time.Duration(cfg.Retention.Period), Now: opts.Now, Log: log,
+		Tree: files, Pool: pool, Schedule: sched, Period: time.Duration(cfg.Retention.Period), Now: opts.Now, Log: log,
 	})
 	bg.Go(func() { purger.Run(runCtx, purgeEvery) })
 	checks := integrity.New(integrity.Options{
-		Pool: pool, Workers: workers.Workers, Interval: time.Duration(cfg.Integrity.Interval), Log: log,
+		Pool: pool, Schedule: sched, Interval: time.Duration(cfg.Integrity.Interval), Log: log,
 	})
 	bg.Go(func() { checks.Run(runCtx) })
 	dav := &webdav.Handler{

@@ -12,8 +12,12 @@
 // does not know (ADR-0003), and a record whose message is gone is never
 // restorable.
 //
-// When Telegram asks to wait while deleting, the Purger waits on its own
-// goroutine and tries again; reads and writes go on meanwhile.
+// The scheduler picks the Worker that deletes: the first by name that is a
+// member of the channel and not flood-waited. When Telegram asks it to
+// wait, the Purger tells the scheduler (so the Worker gets no other task
+// meanwhile), waits on its own goroutine, and tries again; it is in no
+// hurry, and spreading its deletions over more Workers would only get them
+// flood waits too. Reads and writes go on meanwhile with other Workers.
 package retention
 
 import (
@@ -28,9 +32,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"gramdav/internal/channel"
+	"gramdav/internal/schedule"
 	"gramdav/internal/telegram"
 	"gramdav/internal/tree"
-	"gramdav/internal/worker"
 )
 
 // batchSize is how many contents a purge handles at a time.
@@ -40,9 +44,8 @@ const batchSize = 1000
 type Options struct {
 	Tree *tree.Store
 	Pool *pgxpool.Pool
-	// Workers returns the Workers that can be used now
-	// (worker.Manager.Workers).
-	Workers func() []*worker.Worker
+	// Schedule picks the Workers that delete messages.
+	Schedule *schedule.Scheduler
 	// Period is the retention period (config retention.days).
 	Period time.Duration
 	// Now is the clock; default time.Now.
@@ -183,14 +186,12 @@ func (p *Purger) purge(ctx context.Context, batch []tree.Purging) (contents, mes
 	return contents, messages, errors.Join(errs...)
 }
 
-// delete deletes the messages ids of ch with a Worker that is a member.
-// When Telegram asks to wait, it waits and tries again.
-//
-// TODO(06): let the scheduler choose the Worker and learn of its flood
-// waits.
+// delete deletes the messages ids of ch with a Worker the scheduler picks.
+// When Telegram asks to wait, it tells the scheduler, waits and tries
+// again.
 func (p *Purger) delete(ctx context.Context, ch channel.Channel, ids []int) error {
 	for {
-		w, tc, err := member(p.o.Workers(), ch)
+		w, tc, err := p.o.Schedule.Member(ctx, ch, nil)
 		if err != nil {
 			return err
 		}
@@ -202,6 +203,7 @@ func (p *Purger) delete(ctx context.Context, ch channel.Channel, ids []int) erro
 			}
 			return nil
 		}
+		p.o.Schedule.FloodWait(w, f.Duration)
 		p.o.Log.Info("Telegram asks to wait before deleting more messages", "worker", w.Name, "channel", ch.Title, "wait", f.Duration)
 		t := time.NewTimer(f.Duration)
 		select {
@@ -211,15 +213,4 @@ func (p *Purger) delete(ctx context.Context, ch channel.Channel, ids []int) erro
 		case <-t.C:
 		}
 	}
-}
-
-// member returns the first connected Worker that is a member (and so an
-// admin) of ch, and ch as it sees it.
-func member(workers []*worker.Worker, ch channel.Channel) (*worker.Worker, telegram.Channel, error) {
-	for _, w := range workers {
-		if tc, ok := ch.For(w.ID); ok {
-			return w, tc, nil
-		}
-	}
-	return nil, telegram.Channel{}, errors.New("no connected Worker is a member")
 }

@@ -32,6 +32,7 @@ import (
 
 	"gramdav/internal/channel"
 	"gramdav/internal/db"
+	"gramdav/internal/schedule"
 	"gramdav/internal/telegram"
 	"gramdav/internal/tree"
 	"gramdav/internal/worker"
@@ -40,8 +41,8 @@ import (
 // Options are what a Checker needs.
 type Options struct {
 	Pool *pgxpool.Pool
-	// Workers returns the Workers that can be used now (worker.Manager.Workers).
-	Workers func() []*worker.Worker
+	// Schedule picks the Workers that ask Telegram.
+	Schedule *schedule.Scheduler
 	// Interval is how often Run checks (config integrity.interval).
 	Interval time.Duration
 	Log      *slog.Logger
@@ -245,11 +246,13 @@ func (c *Checker) checkChannel(ctx context.Context, conn *pgx.Conn, ch channel.C
 }
 
 // getMessages asks for the messages ids of ch and returns the IDs of those
-// that hold a document. It asks a connected member Worker; when that fails,
-// the next one. A flood wait is waited out in full, and then the same Worker
-// is asked again: the check is in no hurry, and spreading its requests over
-// more Workers would only get those flood waits too, which reads would then
-// run into.
+// that hold a document. It asks the first connected member Worker by name
+// that is not flood-waited (the scheduler's pick); when that fails, the
+// next one. A flood wait is reported to the scheduler, so the Worker gets
+// no other task meanwhile, and waited out in full; then the Worker is asked
+// again: the check is in no hurry, and spreading its requests over more
+// Workers would only get those flood waits too, which reads would then run
+// into.
 func (c *Checker) getMessages(ctx context.Context, ch channel.Channel, ids []int32) (map[int]bool, error) {
 	want := make([]int, len(ids))
 	for i, id := range ids {
@@ -258,16 +261,19 @@ func (c *Checker) getMessages(ctx context.Context, ch channel.Channel, ids []int
 	tried := map[int64]bool{}
 	var errs []error
 	for {
-		w := c.member(ch, tried)
-		if w == nil {
+		w, tc, err := c.o.Schedule.Member(ctx, ch, func(w *worker.Worker) bool { return tried[w.ID] })
+		if errors.Is(err, schedule.ErrNoWorker) {
 			if len(errs) == 0 {
 				return nil, ErrNoWorker
 			}
 			return nil, errors.Join(errs...)
 		}
-		tc, _ := ch.For(w.ID)
+		if err != nil {
+			return nil, err
+		}
 		msgs, err := w.Client().GetMessages(ctx, tc, want)
 		if f, ok := telegram.AsFloodWait(err); ok {
+			c.o.Schedule.FloodWait(w, f.Duration)
 			c.o.Log.Info("integrity check waits for Telegram", "worker", w.Name, "channel", ch.Title, "wait", f.Duration, "err", err)
 			if err := sleep(ctx, f.Duration); err != nil {
 				return nil, err
@@ -302,17 +308,6 @@ func sleep(ctx context.Context, d time.Duration) error {
 	case <-t.C:
 		return nil
 	}
-}
-
-// member returns the first connected Worker by name that is a member of ch
-// and not in skip, or nil.
-func (c *Checker) member(ch channel.Channel, skip map[int64]bool) *worker.Worker {
-	for _, w := range c.o.Workers() {
-		if _, ok := ch.For(w.ID); ok && !skip[w.ID] {
-			return w
-		}
-	}
-	return nil
 }
 
 // MarkLost records that the message at loc is gone from its channel, or

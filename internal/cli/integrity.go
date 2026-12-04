@@ -10,6 +10,7 @@ import (
 
 	"gramdav/internal/db"
 	"gramdav/internal/integrity"
+	"gramdav/internal/schedule"
 	"gramdav/internal/worker"
 )
 
@@ -31,7 +32,11 @@ func (c command) check(ctx context.Context, args []string) error {
 		return err
 	}
 	defer m.Close()
-	r, err := integrity.New(integrity.Options{Pool: d.Pool, Workers: m.Workers, Log: d.Log}).Check(ctx)
+	sched, err := schedule.New(ctx, schedule.Options{Workers: m.Workers, Pool: d.Pool, Config: cfg, Log: d.Log})
+	if err != nil {
+		return err
+	}
+	r, err := integrity.New(integrity.Options{Pool: d.Pool, Schedule: sched, Log: d.Log}).Check(ctx)
 	if errors.Is(err, integrity.ErrRunning) {
 		return err
 	}
