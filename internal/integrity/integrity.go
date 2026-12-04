@@ -330,6 +330,20 @@ const lostSlicesSQL = `
 	GROUP BY content_id, seq
 	HAVING bool_and(lost_at IS NOT NULL)`
 
+// LastCheck returns the newest recorded check: when it finished and how many
+// slice messages it could not check. ok is false before the first check.
+func LastCheck(ctx context.Context, pool *pgxpool.Pool) (finished time.Time, unchecked int64, ok bool, err error) {
+	err = pool.QueryRow(ctx, "SELECT finished_at, unchecked FROM integrity_checks ORDER BY finished_at DESC LIMIT 1").
+		Scan(&finished, &unchecked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, 0, false, nil
+	}
+	if err != nil {
+		return time.Time{}, 0, false, fmt.Errorf("read the last integrity check: %w", err)
+	}
+	return finished, unchecked, true, nil
+}
+
 // CountDamaged returns the number of damaged files in the tree.
 func CountDamaged(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	var n int

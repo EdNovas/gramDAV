@@ -427,3 +427,37 @@ func TestMetricsReportTheReadStreamsEachWorkerServes(t *testing.T) {
 		return scrape(t, s).sumOver(t, "gramdav_worker_read_streams", "w1", "w2") == 0
 	})
 }
+
+// expectTimestamp checks that a series holds a Unix time between from and
+// to (to the second).
+func expectTimestamp(t *testing.T, m scraped, from, to time.Time, name string, labels ...string) {
+	t.Helper()
+	v, ok := m.value(name, labels...)
+	if !ok {
+		t.Errorf("/metrics has no series %s", series(name, labels...))
+		return
+	}
+	if at := time.Unix(0, int64(v*1e9)); at.Before(from.Truncate(time.Second)) || at.After(to) {
+		t.Errorf("/metrics: %s = %v (%v), want a time between %v and %v", series(name, labels...), v, at, from, to)
+	}
+}
+
+func TestMetricsReportDamagedFilesAndTheLastIntegrityCheck(t *testing.T) {
+	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize))
+	m := scrape(t, s)
+	expectMetric(t, m, 0, "gramdav_damaged_files")
+	expectMetric(t, m, 0, "gramdav_integrity_last_check_timestamp_seconds")
+	film := putFile(t, s, alice, "film.mkv", randomBytes(17, 2*testSliceBytes))
+	putFile(t, s, alice, "other.bin", randomBytes(18, 1000))
+	s.Telegram.DeleteMessage(film[1].channel, film[1].id)
+
+	before := time.Now()
+	if _, err := s.CLI(t, "check"); err != nil {
+		t.Fatalf("gramdav check: %v", err)
+	}
+
+	m = scrape(t, s)
+	expectMetric(t, m, 1, "gramdav_damaged_files")
+	expectTimestamp(t, m, before, time.Now(), "gramdav_integrity_last_check_timestamp_seconds")
+	expectMetric(t, m, 0, "gramdav_integrity_last_check_unchecked_messages")
+}

@@ -14,6 +14,7 @@ import (
 
 	"gramdav/internal/config"
 	"gramdav/internal/content"
+	"gramdav/internal/integrity"
 	"gramdav/internal/schedule"
 	"gramdav/internal/worker"
 )
@@ -49,7 +50,7 @@ func Handler(src Sources) http.Handler {
 // collect computes every metric.
 func (src Sources) collect(ctx context.Context) ([]*family, error) {
 	var all []*family
-	for _, group := range []func(context.Context) ([]*family, error){src.workers, src.uploads} {
+	for _, group := range []func(context.Context) ([]*family, error){src.workers, src.uploads, src.integrity} {
 		fs, err := group(ctx)
 		if err != nil {
 			return nil, err
@@ -119,6 +120,37 @@ func (src Sources) workers(ctx context.Context) ([]*family, error) {
 		gauge("gramdav_workers_connected", "Workers connected to Telegram and in use.").add(float64(len(connected))),
 		state, today, dailyCap, uploaded, downloaded, floods, floodLeft, uploading, reading,
 	}, nil
+}
+
+// integrity are the metrics of damaged files and integrity checks.
+func (src Sources) integrity(ctx context.Context) ([]*family, error) {
+	damaged, err := integrity.CountDamaged(ctx, src.Pool)
+	if err != nil {
+		return nil, err
+	}
+	finished, unchecked, _, err := integrity.LastCheck(ctx, src.Pool)
+	if err != nil {
+		return nil, err
+	}
+	return []*family{
+		gauge("gramdav_damaged_files",
+			"Damaged files: files with a slice no storage channel holds any more (`gramdav damaged` lists them).").
+			add(float64(damaged)),
+		gauge("gramdav_integrity_last_check_timestamp_seconds",
+			"When the last integrity check finished, as a Unix time; 0 before the first (serve checks every integrity.interval).").
+			add(unixTime(finished)),
+		gauge("gramdav_integrity_last_check_unchecked_messages",
+			"Slice messages the last integrity check could not check because no Worker could read their storage channel.").
+			add(float64(unchecked)),
+	}, nil
+}
+
+// unixTime is t in seconds since 1970, or 0 for the zero time.
+func unixTime(t time.Time) float64 {
+	if t.IsZero() {
+		return 0
+	}
+	return float64(t.UnixNano()) / 1e9
 }
 
 // uploads are the metrics of uploads in progress.
