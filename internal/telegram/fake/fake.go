@@ -92,9 +92,12 @@ type Telegram struct {
 	sessions     map[string]*account // by auth key
 	maxParts     [2]int              // free, premium
 	interceptors []func(context.Context, Call) error
-	secret       [8]byte             // makes access hashes unguessable
+	secret       [8]byte // makes access hashes unguessable
 	channels     map[int64]*channel
 	invites      map[string]*channel // by invite hash
+	uploads      map[uploadKey]*upload
+	documents    map[int64]*document
+	refEpoch     int // bumped by ExpireFileReferences
 }
 
 type account struct {
@@ -109,12 +112,14 @@ type account struct {
 // New returns an empty fake Telegram.
 func New() *Telegram {
 	t := &Telegram{
-		nextID:   1000,
-		accounts: map[string]*account{},
-		sessions: map[string]*account{},
-		maxParts: [2]int{DefaultMaxPartsFree, DefaultMaxPartsPremium},
-		channels: map[int64]*channel{},
-		invites:  map[string]*channel{},
+		nextID:    1000,
+		accounts:  map[string]*account{},
+		sessions:  map[string]*account{},
+		maxParts:  [2]int{DefaultMaxPartsFree, DefaultMaxPartsPremium},
+		channels:  map[int64]*channel{},
+		invites:   map[string]*channel{},
+		uploads:   map[uploadKey]*upload{},
+		documents: map[int64]*document{},
 	}
 	rand.Read(t.secret[:])
 	return t
@@ -347,15 +352,15 @@ func (c *client) Self(ctx context.Context) (telegram.Account, error) {
 	return telegram.Account{UserID: acc.userID, DC: acc.DC, Premium: acc.Premium, UploadMaxParts: parts}, nil
 }
 
-var errTODO = errors.New("fake telegram: not implemented")
-
 // channel is a private broadcast channel.
 type channel struct {
 	id      int64
 	title   string
 	creator int64
 	// members maps user IDs to whether they are admins. The creator is.
-	members map[int64]bool
+	members     map[int64]bool
+	messages    map[int]*message
+	lastMessage int
 }
 
 // ChannelInfo is a channel's state, for tests to inspect.
@@ -420,7 +425,8 @@ func (c *client) CreateChannel(ctx context.Context, title string) (telegram.Chan
 	if title == "" {
 		return telegram.Channel{}, &telegram.RPCError{Code: 400, Type: "CHAT_TITLE_EMPTY"}
 	}
-	ch := &channel{id: c.t.id(), title: title, creator: acc.userID, members: map[int64]bool{acc.userID: true}}
+	ch := &channel{id: c.t.id(), title: title, creator: acc.userID,
+		members: map[int64]bool{acc.userID: true}, messages: map[int]*message{}}
 	c.t.channels[ch.id] = ch
 	return telegram.Channel{ID: ch.id, AccessHash: c.t.accessHash('c', ch.id, acc.userID)}, nil
 }
@@ -480,22 +486,267 @@ func (c *client) PromoteAdmin(ctx context.Context, ch telegram.Channel, userID i
 	return nil
 }
 
-func (c *client) SaveFilePart(ctx context.Context, p telegram.FilePart) error { return errTODO }
+// upload is a file whose parts are being saved.
+type upload struct {
+	big   bool
+	total int // TotalParts a part announced, or -1
+	parts map[int][]byte
+}
+
+type uploadKey struct {
+	user   int64
+	fileID int64
+}
+
+// message is a channel message with a document.
+type message struct {
+	id      int
+	doc     int64
+	deleted bool
+}
+
+// document is an uploaded file.
+type document struct {
+	id      int64
+	dc      int
+	data    []byte
+	deleted bool
+}
+
+func errParts() error { return &telegram.RPCError{Code: 400, Type: "FILE_PARTS_INVALID"} }
+
+func (c *client) SaveFilePart(ctx context.Context, p telegram.FilePart) error {
+	acc, err := c.begin(ctx, MethodSaveFilePart)
+	if err != nil {
+		return err
+	}
+	defer c.t.mu.Unlock()
+	switch {
+	case len(p.Bytes) == 0:
+		return &telegram.RPCError{Code: 400, Type: "FILE_PART_EMPTY"}
+	case len(p.Bytes) > telegram.PartSize:
+		return &telegram.RPCError{Code: 400, Type: "FILE_PART_TOO_BIG"}
+	case p.Part < 0 || p.Part >= c.t.maxPartsOf(acc):
+		return errParts()
+	case p.Big && (p.TotalParts == 0 || p.TotalParts < -1 || (p.TotalParts > 0 && p.Part >= p.TotalParts)):
+		return errParts()
+	}
+	key := uploadKey{acc.userID, p.FileID}
+	u := c.t.uploads[key]
+	if u == nil {
+		u = &upload{big: p.Big, total: -1, parts: map[int][]byte{}}
+		c.t.uploads[key] = u
+	}
+	if u.big != p.Big {
+		return errParts()
+	}
+	if p.Big && p.TotalParts > 0 {
+		if u.total > 0 && u.total != p.TotalParts {
+			return errParts()
+		}
+		u.total = p.TotalParts
+	}
+	u.parts[p.Part] = bytes.Clone(p.Bytes)
+	return nil
+}
+
+func (t *Telegram) maxPartsOf(acc *account) int {
+	if acc.Premium {
+		return t.maxParts[1]
+	}
+	return t.maxParts[0]
+}
 
 func (c *client) SendDocument(ctx context.Context, ch telegram.Channel, f telegram.UploadedFile) (telegram.Message, error) {
-	return telegram.Message{}, errTODO
+	acc, err := c.begin(ctx, MethodSendDocument)
+	if err != nil {
+		return telegram.Message{}, err
+	}
+	defer c.t.mu.Unlock()
+	x, err := c.t.channel(acc, ch)
+	if err != nil {
+		return telegram.Message{}, err
+	}
+	if !x.members[acc.userID] {
+		return telegram.Message{}, &telegram.RPCError{Code: 403, Type: "CHAT_WRITE_FORBIDDEN"}
+	}
+	key := uploadKey{acc.userID, f.ID}
+	u := c.t.uploads[key]
+	if u == nil || u.big != f.Big || f.Parts <= 0 || f.Parts != len(u.parts) || f.Parts > c.t.maxPartsOf(acc) ||
+		(u.total > 0 && u.total != f.Parts) {
+		return telegram.Message{}, errParts()
+	}
+	var data []byte
+	for i := range f.Parts {
+		p, ok := u.parts[i]
+		// Every part but the last is PartSize long.
+		if !ok || (i < f.Parts-1 && len(p) != telegram.PartSize) {
+			return telegram.Message{}, errParts()
+		}
+		data = append(data, p...)
+	}
+	if !f.Big && len(data) > telegram.SmallFileLimit {
+		return telegram.Message{}, &telegram.RPCError{Code: 400, Type: "FILE_PARTS_INVALID"}
+	}
+	delete(c.t.uploads, key)
+	doc := &document{id: c.t.id(), dc: acc.DC, data: data}
+	c.t.documents[doc.id] = doc
+	x.lastMessage++
+	m := &message{id: x.lastMessage, doc: doc.id}
+	x.messages[m.id] = m
+	return telegram.Message{ID: m.id, Document: c.t.documentFor(acc, doc)}, nil
+}
+
+// documentFor returns doc as acc sees it. t.mu must be held.
+func (t *Telegram) documentFor(acc *account, doc *document) *telegram.Document {
+	return &telegram.Document{
+		ID:            doc.id,
+		AccessHash:    t.accessHash('d', doc.id, acc.userID),
+		FileReference: t.fileReference(acc, doc),
+		DC:            doc.dc,
+		Size:          int64(len(doc.data)),
+	}
+}
+
+// fileReference is acc's current file reference for doc. It changes when
+// ExpireFileReferences is called.
+func (t *Telegram) fileReference(acc *account, doc *document) []byte {
+	b := make([]byte, 8)
+	binary.LittleEndian.PutUint64(b, uint64(t.accessHash('r', doc.id^int64(t.refEpoch)<<32, acc.userID)))
+	return b
+}
+
+// ExpireFileReferences makes every file reference handed out so far expire,
+// as Telegram's do after some hours. GetFile then fails with
+// telegram.ErrFileReferenceExpired until the message is fetched again.
+func (t *Telegram) ExpireFileReferences() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.refEpoch++
+}
+
+func checkIDs(ids []int) error {
+	switch {
+	case len(ids) == 0:
+		return &telegram.RPCError{Code: 400, Type: "MESSAGE_IDS_EMPTY"}
+	case len(ids) > telegram.MaxMessagesPerCall:
+		// Telegram's limit; the fake refuses more so that callers batch.
+		return &telegram.RPCError{Code: 400, Type: "LIMIT_INVALID"}
+	}
+	return nil
 }
 
 func (c *client) GetMessages(ctx context.Context, ch telegram.Channel, ids []int) ([]telegram.Message, error) {
-	return nil, errTODO
+	acc, err := c.begin(ctx, MethodGetMessages)
+	if err != nil {
+		return nil, err
+	}
+	defer c.t.mu.Unlock()
+	x, err := c.t.channel(acc, ch)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkIDs(ids); err != nil {
+		return nil, err
+	}
+	out := make([]telegram.Message, len(ids))
+	for i, id := range ids {
+		out[i].ID = id
+		if m := x.messages[id]; m != nil && !m.deleted {
+			out[i].Document = c.t.documentFor(acc, c.t.documents[m.doc])
+		}
+	}
+	return out, nil
 }
 
-func (c *client) GetFile(ctx context.Context, doc telegram.Document, offset int64, limit int) ([]byte, error) {
-	return nil, errTODO
+func (c *client) GetFile(ctx context.Context, loc telegram.Document, offset int64, limit int) ([]byte, error) {
+	acc, err := c.begin(ctx, MethodGetFile)
+	if err != nil {
+		return nil, err
+	}
+	defer c.t.mu.Unlock()
+	if err := telegram.CheckGetFile(offset, limit); err != nil {
+		return nil, err
+	}
+	doc := c.t.documents[loc.ID]
+	if doc == nil || loc.AccessHash != c.t.accessHash('d', loc.ID, acc.userID) {
+		return nil, &telegram.RPCError{Code: 400, Type: "LOCATION_INVALID"}
+	}
+	// The document of a deleted message cannot be referenced any more;
+	// fetching the message again shows that it is gone.
+	if doc.deleted || !bytes.Equal(loc.FileReference, c.t.fileReference(acc, doc)) {
+		return nil, telegram.ErrFileReferenceExpired
+	}
+	if offset >= int64(len(doc.data)) {
+		return []byte{}, nil
+	}
+	return bytes.Clone(doc.data[offset:min(offset+int64(limit), int64(len(doc.data)))]), nil
 }
 
 func (c *client) DeleteMessages(ctx context.Context, ch telegram.Channel, ids []int) error {
-	return errTODO
+	acc, err := c.begin(ctx, MethodDeleteMessages)
+	if err != nil {
+		return err
+	}
+	defer c.t.mu.Unlock()
+	x, err := c.t.channel(acc, ch)
+	if err != nil {
+		return err
+	}
+	if !x.members[acc.userID] {
+		return &telegram.RPCError{Code: 403, Type: "MESSAGE_DELETE_FORBIDDEN"}
+	}
+	if err := checkIDs(ids); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		x.deleteMessage(c.t, id)
+	}
+	return nil
+}
+
+// deleteMessage deletes message id, if it exists, and its document.
+func (x *channel) deleteMessage(t *Telegram, id int) {
+	if m := x.messages[id]; m != nil && !m.deleted {
+		m.deleted = true
+		t.documents[m.doc].deleted = true
+	}
+}
+
+// MessageInfo is a message's state, for tests to inspect.
+type MessageInfo struct {
+	ID int
+	// Data is a copy of the message's document content.
+	Data []byte
+}
+
+// Messages returns the messages of a channel that have not been deleted,
+// in ID order.
+func (t *Telegram) Messages(channelID int64) []MessageInfo {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	x := t.channels[channelID]
+	if x == nil {
+		panic(fmt.Sprintf("fake telegram: no channel %d", channelID))
+	}
+	var out []MessageInfo
+	for _, m := range x.messages {
+		if !m.deleted {
+			out = append(out, MessageInfo{ID: m.id, Data: bytes.Clone(t.documents[m.doc].data)})
+		}
+	}
+	slices.SortFunc(out, func(a, b MessageInfo) int { return cmp.Compare(a.ID, b.ID) })
+	return out
+}
+
+// DeleteMessage deletes a message as if someone had deleted it in an
+// official app, for tests of lost slices.
+func (t *Telegram) DeleteMessage(channelID int64, id int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if x := t.channels[channelID]; x != nil {
+		x.deleteMessage(t, id)
+	}
 }
 
 func (c *client) Close() error {
