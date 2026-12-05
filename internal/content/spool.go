@@ -94,12 +94,13 @@ func newSpooled(dir string, offset int64) (*spooled, error) {
 
 // spool writes piece, the file's next bytes, into sp, the slice being
 // received, whose size does not count them yet, and returns how many of
-// them it took: all of them unencrypted; encrypted, those that fit in the
-// tail's segment, which it spools once that is complete. Call it with the
-// writing token.
+// them it took. Unencrypted, those are the bytes written to sp's file: all
+// of them unless it fails. Encrypted, those that fit in the tail's segment,
+// which it spools once that is complete; none if that fails. Call it with
+// the writing token.
 func (u *upload) spool(ctx context.Context, sp *spooled, piece []byte) (int, error) {
 	if u.content.key == nil {
-		return len(piece), u.writeAt(ctx, sp.f, piece, sp.size)
+		return u.writeAt(ctx, sp.f, piece, sp.size)
 	}
 	n := min(len(piece), encryption.SegmentSize-len(u.tail))
 	u.tail = append(u.tail, piece[:n]...)
@@ -118,39 +119,41 @@ func (u *upload) spool(ctx context.Context, sp *spooled, piece []byte) (int, err
 func (u *upload) writeTail(ctx context.Context, sp *spooled) error {
 	k := sp.size / encryption.SegmentSize // the segment's number in the slice
 	u.sealed = u.content.key.EncryptSegment(u.sealed[:0], sp.offset/encryption.SegmentSize+k, u.tail)
-	if err := u.writeAt(ctx, sp.f, u.sealed, k*encryption.StoredSegmentSize); err != nil {
+	if _, err := u.writeAt(ctx, sp.f, u.sealed, k*encryption.StoredSegmentSize); err != nil {
 		return err
 	}
 	u.tail = u.tail[:0]
 	return nil
 }
 
-// writeAt writes b at off of the spool file f. While the disk is full it
+// writeAt writes b at off of the spool file f and returns how many bytes
+// of b it wrote: all of them unless it fails. While the disk is full it
 // tries again, and fails with ErrSpoolFull once Options.Wait has passed
 // without progress.
-func (u *upload) writeAt(ctx context.Context, f *os.File, b []byte, off int64) error {
+func (u *upload) writeAt(ctx context.Context, f *os.File, b []byte, off int64) (int, error) {
 	var noSpaceSince time.Time
+	written := 0
 	for {
-		n, err := f.WriteAt(b, off)
-		b, off = b[n:], off+int64(n)
+		n, err := u.s.o.WriteSpool(f, b[written:], off+int64(written))
+		written += n
 		if err == nil {
-			return nil
+			return written, nil
 		}
 		if !errors.Is(err, syscall.ENOSPC) {
-			return fmt.Errorf("write to the spool: %w", err)
+			return written, fmt.Errorf("write to the spool: %w", err)
 		}
 		if noSpaceSince.IsZero() || n > 0 {
 			noSpaceSince = time.Now()
 		}
 		if time.Since(noSpaceSince) >= u.s.o.Wait {
-			return fmt.Errorf("%w (%v)", ErrSpoolFull, err)
+			return written, fmt.Errorf("%w (%v)", ErrSpoolFull, err)
 		}
 		select {
 		case <-time.After(min(time.Second, u.s.o.Wait/4)):
 		case <-ctx.Done():
-			return ctx.Err()
+			return written, ctx.Err()
 		case <-u.s.bg.Done():
-			return ErrShuttingDown
+			return written, ErrShuttingDown
 		}
 	}
 }

@@ -275,6 +275,61 @@ func TestAChunkThatFindsTheSpoolFullGets503AfterWaitingAndRcloneSendsItAgain(t *
 	expectEmptySpool(t, s)
 }
 
+// The spool's disk fills up in the middle of a chunk: the chunk gets 503
+// once the disk has stayed full for the client wait. Sent again once there
+// is room, the chunk adds to the spool what it does not hold yet, and the
+// file reads back as sent, encrypted or not.
+func TestAChunkCutShortByAFullDiskGets503AndSentAgainLeavesTheFileAsSent(t *testing.T) {
+	for _, encrypt := range []bool{true, false} {
+		t.Run(map[bool]string{true: "encrypted", false: "unencrypted"}[encrypt], func(t *testing.T) {
+			s := gramdavtest.Start(t, gramdavtest.WithWorkers("w1"), withSliceSize(testSliceSize),
+				gramdavtest.WithClientWait(300*time.Millisecond),
+				gramdavtest.WithConfig(func(c *config.Config) { c.Encryption.Enabled = encrypt }))
+			alice := s.AddCredential(t, "alice", false)
+			data := randomBytes(21, 1<<20)
+			put := func() gramdavtest.Response {
+				t.Helper()
+				return s.Do(t, "PUT", uploadPath("alice", "up", chunk(0, len(data)-1)), &alice, nil, string(data))
+			}
+			expectStatus(t, s.Do(t, "MKCOL", uploadPath("alice", "up", ""), &alice, nil, ""), http.StatusCreated, "MKCOL")
+
+			// Room for one and a half 64 KiB segments: the disk fills up
+			// in the middle of a write.
+			s.SpoolDisk.Fill(100_000)
+			expectStatus(t, put(), http.StatusServiceUnavailable, "PUT of the chunk while the disk is full")
+			s.SpoolDisk.Free()
+			expectStatus(t, put(), http.StatusCreated, "PUT of the chunk sent again")
+
+			sum := map[string]string{"OC-Checksum": fmt.Sprintf("SHA1:%x", sha1.Sum(data))}
+			var moved gramdavtest.Response
+			eventually(t, "MOVE no longer answers 423", func() bool {
+				moved = moveUpload(t, s, alice, "up", "a.bin", sum)
+				return moved.Status != http.StatusLocked
+			})
+			expectStatus(t, moved, http.StatusCreated, "MOVE")
+			got := s.Do(t, "GET", davPath("alice", "a.bin"), &alice, nil, "")
+			if i := firstDifference(got.Body, string(data)); i >= 0 {
+				t.Errorf("GET returns %d bytes that differ from the %d sent from byte %d on", len(got.Body), len(data), i)
+			}
+			expectEmptySpool(t, s)
+		})
+	}
+}
+
+// firstDifference returns the offset of the first byte where a and b
+// differ, or -1 if they are equal.
+func firstDifference(a, b string) int {
+	for i := range min(len(a), len(b)) {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+	if len(a) != len(b) {
+		return min(len(a), len(b))
+	}
+	return -1
+}
+
 func TestDeletingAnUploadInProgressLeavesNoSpoolAndNoMessages(t *testing.T) {
 	s, alice, _ := startWithStorage(t, withSliceSize(testSliceSize))
 	var (

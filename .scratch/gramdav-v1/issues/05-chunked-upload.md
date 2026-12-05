@@ -99,3 +99,5 @@ rclone 用 Nextcloud 分块协议上传大文件，单个文件可达 100 GB。g
 - 服务关闭时不再中断即将发出的切片：关闭后不再开始新切片，字节还没读完的切片在发出前停止；字节已全部读出的切片最多再等 `SendGrace`（默认 30 秒，`app.Options.SendGrace`）完成发送并写入 `upload_slices`，下次启动时随中止的上传一起删除。只有超过这段时间仍未得到 Telegram 答复的切片才会被中断，仍可能成为孤儿。上面“关闭时正在发送的切片会被中断”一条由此收窄。
 
 2026-12-04，已完成并合入集成分支 `gramdav-v1`（含代码评审后的修复）。gofmt、go vet 和 `go test -race ./...` 全部通过（真实 PostgreSQL 17、rclone v1.76.0、模拟 Telegram）。需要真实 Telegram 的部分留给 13。
+- 关闭加密时，写暂存失败后，已接收的字节数、切片大小和 SHA-1 按整段数据推进，没写进磁盘的字节也算在内。失败的情况包括：磁盘满等到 `Wait`、请求中断、服务关闭、其他写错误。rclone 在 503 后重发该分块时会跳过这些字节，暂存文件中间留下一段零。由于 SHA-1 同样算上了这些字节，`OC-Checksum` 仍然通过，损坏的文件照常提交。现在只计入实际写进暂存的字节（`spool.go` 的 `writeAt` 返回写入的字节数）。开启加密时本来就正确：分段写失败会整段回退。
+- 测试接缝：`app.Options.WriteSpool`（传给 `content.Options.WriteSpool`）和 `gramdavtest.Server.SpoolDisk`，可以让暂存所在的磁盘在一次写入中途写满。`TestAChunkCutShortByAFullDiskGets503AndSentAgainLeavesTheFileAsSent` 在加密开启和关闭两种情况下覆盖这条路径：分块写到一半时磁盘满，等满 `Wait` 后返回 503；有空间后重发同一分块，提交后读回的内容与发送的一致。上面“ENOSPC 的路径没有自动测试”一条不再成立。

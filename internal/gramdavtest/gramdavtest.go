@@ -22,9 +22,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -49,6 +52,8 @@ type Server struct {
 	Telegram *fake.Telegram
 	// Clock is the server's clock; tests move it forward.
 	Clock *Clock
+	// SpoolDisk is the disk the server's spool is on; tests fill it.
+	SpoolDisk *SpoolDisk
 
 	statements statementCounter
 	logger     *slog.Logger
@@ -131,6 +136,44 @@ func (c *Clock) Now() time.Time { return time.Now().Add(time.Duration(c.offset.L
 // Advance moves the clock forward by d.
 func (c *Clock) Advance(d time.Duration) { c.offset.Add(int64(d)) }
 
+// SpoolDisk is the disk a test server's spool is on, as far as the server
+// can tell: it has room for everything until a test fills it.
+type SpoolDisk struct {
+	mu   sync.Mutex
+	full bool
+	room int64 // while full, the bytes that still fit
+}
+
+// Fill makes the disk full once room more bytes are written to the spool:
+// a write past them writes what fits and fails with ENOSPC, until Free.
+func (d *SpoolDisk) Fill(room int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.full, d.room = true, room
+}
+
+// Free makes room for everything again.
+func (d *SpoolDisk) Free() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.full = false
+}
+
+// writeAt writes b at off of the spool file f, as far as there is room.
+func (d *SpoolDisk) writeAt(f *os.File, b []byte, off int64) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.full {
+		return f.WriteAt(b, off)
+	}
+	n, err := f.WriteAt(b[:min(int64(len(b)), d.room)], off)
+	d.room -= int64(n)
+	if err == nil && n < len(b) {
+		err = &os.PathError{Op: "write", Path: f.Name(), Err: syscall.ENOSPC}
+	}
+	return n, err
+}
+
 // DefaultQuota is the quota a test server reports unless WithConfig changes it.
 const DefaultQuota config.Size = 1 << 40
 
@@ -157,6 +200,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 		ConfigPath: filepath.Join(dir, "gramdav.toml"),
 		Telegram:   fake.New(),
 		Clock:      &Clock{},
+		SpoolDisk:  &SpoolDisk{},
 		logger:     slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelDebug})),
 		phones:     map[string]string{},
 	}
@@ -191,6 +235,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 		PurgeInterval:  o.purgeInterval,
 		MaxInPlaceWait: o.inPlace,
 		Middleware:     o.middleware,
+		WriteSpool:     s.SpoolDisk.writeAt,
 	}
 	t.Cleanup(func() {
 		if s.stop != nil {
@@ -213,6 +258,7 @@ func (s *Server) Reopen(t testing.TB, databaseURL string) *Server {
 		ConfigPath: filepath.Join(t.TempDir(), "gramdav.toml"),
 		Telegram:   s.Telegram,
 		Clock:      s.Clock,
+		SpoolDisk:  s.SpoolDisk,
 		logger:     s.logger,
 		phones:     s.phones,
 		app:        s.app,

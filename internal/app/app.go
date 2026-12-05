@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -69,6 +70,9 @@ type Options struct {
 	// Middleware, if set, wraps the HTTP handler. Tests inject faults
 	// between client and server with it.
 	Middleware func(http.Handler) http.Handler
+	// WriteSpool writes to the spool's files; default (*os.File).WriteAt.
+	// Tests make the spool's disk full with it.
+	WriteSpool func(f *os.File, b []byte, off int64) (int, error)
 }
 
 // DefaultWorkerRefresh is the default of Options.WorkerRefresh.
@@ -200,6 +204,7 @@ func Open(ctx context.Context, cfg config.Config, opts Options) (*Server, error)
 		MultiWorkerReads:   cfg.Read.MultiWorker,
 		OnBlockRead:        reads.Observe,
 		Now:                opts.Now,
+		WriteSpool:         opts.WriteSpool,
 		Log:                log,
 	})
 	if err != nil {

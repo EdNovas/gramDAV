@@ -41,6 +41,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"sync"
 	"time"
 
@@ -102,7 +103,10 @@ type Options struct {
 	OnBlockRead func(BlockRead)
 	// Now is the clock; default time.Now.
 	Now func() time.Time
-	Log *slog.Logger
+	// WriteSpool writes b at off of the spool file f; default
+	// (*os.File).WriteAt. Tests make the spool's disk full with it.
+	WriteSpool func(f *os.File, b []byte, off int64) (int, error)
+	Log        *slog.Logger
 }
 
 // Store reads and writes file content.
@@ -158,6 +162,9 @@ func New(ctx context.Context, o Options) (*Store, error) {
 	}
 	if o.Now == nil {
 		o.Now = time.Now
+	}
+	if o.WriteSpool == nil {
+		o.WriteSpool = (*os.File).WriteAt
 	}
 	if o.ReadAhead <= 0 {
 		o.ReadAhead = DefaultReadAhead
